@@ -92,6 +92,10 @@ class HoAhApp:
 
     def quit(self) -> None:
         c = self.controller
+        if self.main.image_dialog.busy:
+            answer = QMessageBox.question(None, "正在处理图片", "退出会丢失当前图片请求的结果。确定退出吗？")
+            if answer != QMessageBox.Yes:
+                return
         if c.is_recording:
             answer = QMessageBox.question(None, "正在录音", "正在录音，退出会停止录音并保存已录内容。确定退出吗？")
             if answer != QMessageBox.Yes:
@@ -132,4 +136,5 @@ def main() -> None:
     repair_incomplete(config.sessions_dir())
     app = HoAhApp(qt, autostart="--autostart" in sys.argv)
     qt.aboutToQuit.connect(lambda: app.controller.stop_recording(prepare=False))
+    qt.aboutToQuit.connect(app.main.playback.pause)
     sys.exit(qt.exec())

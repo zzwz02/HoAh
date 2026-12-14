@@ -7,10 +7,10 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import config
+from . import astra, config, transcriber
 from .config import Settings
 from .recorder import Recorder, RecordingError, read_meta, write_meta
-from .transcriber import describe_parts, polish_only, prepare_session, reset_state, run_session
+from .transcriber import reset_state
 
 
 class Controller(QObject):
@@ -134,13 +134,13 @@ class Controller(QObject):
             self.transcribe_event.emit({"type": "rejected", "text": error})
             return
         if redo:
-            reset_state(session)
+            reset_state(config.result_dir(session, self.settings.transcription_model))
         self._start_worker(session, "transcribe", config.get_api_key()[0])
 
     def start_polish(self, session: Path | None, redo: bool = False) -> None:
         self.transcribe_event.emit({"type": "clear"})
         error = self._check_can_transcribe(session)
-        if not error and not (session / "transcript.md").exists():
+        if not error and not (config.result_dir(session, self.settings.transcription_model) / "transcript.md").exists():
             error = "这个会话还没有转写，请先点击“转写 / 继续”。"
         if error:
             self.transcribe_event.emit({"type": "rejected", "text": error})
@@ -148,42 +148,48 @@ class Controller(QObject):
         self._start_worker(session, "polish", config.get_api_key()[0], redo=redo)
 
     def _start_worker(self, session: Path, mode: str, key: str | None, redo: bool = False) -> None:
-        """mode "prepare": merge + split only; "transcribe": prepare if needed, then call gpt-transcribe;
+        """mode "prepare": merge + split only; "transcribe": prepare if needed, then call the selected model;
         "polish": gpt-6-luna strict polish of an existing transcript."""
-        meta = read_meta(session)
+        settings = Settings.load()
+        # Use the same selection as the UI's resume/redo checks, even if settings changed on disk.
+        settings.transcription_model = self.settings.transcription_model
+        pipeline = astra if settings.transcription_model == config.ASTRA_MODEL else transcriber
+        output = config.result_dir(session, settings.transcription_model)
+        if pipeline is astra:
+            output.mkdir(exist_ok=True)
+        meta = read_meta(output)
         meta.pop("last_error", None)
         meta["status"] = {"prepare": "preparing", "transcribe": "transcribing", "polish": "polishing"}[mode]
-        write_meta(session, meta)
+        write_meta(output, meta)
 
         self.mode = mode
         self.live_text = {}
         self.live_polished = {}
         self.worker_session = session
-        settings = Settings.load()
         emit = self.transcribe_event.emit  # Qt queues cross-thread emissions to the GUI thread
 
         def work() -> None:
             try:
                 if mode == "prepare":
-                    _, state = prepare_session(session, emit)
-                    m = read_meta(session)
+                    _, state = pipeline.prepare_session(session, emit)
+                    m = read_meta(output)
                     m["status"] = "recorded"
-                    write_meta(session, m)
-                    emit({"type": "prepared", "session": session, "text": describe_parts(state)})
+                    write_meta(output, m)
+                    emit({"type": "prepared", "session": session, "text": pipeline.describe_parts(state)})
                 elif mode == "polish":
-                    markdown = polish_only(session, settings, key, emit, redo=redo)
+                    markdown = pipeline.polish_only(session, settings, key, emit, redo=redo)
                     emit({"type": "done", "session": session, "text": markdown, "mode": mode})
                 else:
-                    markdown = run_session(session, settings, key, emit)
+                    markdown = pipeline.run_session(session, settings, key, emit)
                     emit({"type": "done", "session": session, "text": markdown, "mode": mode})
             except Exception as exc:  # API, ffmpeg, disk: all shown in the UI
                 message = str(exc) or exc.__class__.__name__
                 if mode == "prepare":
                     message = f"合并/切分失败：{message}"
-                m = read_meta(session)
+                m = read_meta(output)
                 m["status"] = "error"
                 m["last_error"] = message
-                write_meta(session, m)
+                write_meta(output, m)
                 emit({"type": "error", "session": session, "text": message})
 
         self.worker = threading.Thread(target=work, name=mode, daemon=True)

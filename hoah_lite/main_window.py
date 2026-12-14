@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 from pathlib import Path
 
@@ -13,14 +14,18 @@ from PySide6.QtWidgets import (
     QPushButton, QSplitter, QVBoxLayout, QWidget,
 )
 
-from . import config
-from .config import SOURCES, TRACK_LABELS
+from . import astra, config
+from .config import SOURCES, result_dir
 from .controller import Controller
+from .image_dialog import ImageDialog
+from .playback import PlaybackBar
+from .speaker_dialog import SegmentDialog, SpeakerDialog
 from .recorder import read_meta
 from . import polisher
-from .transcriber import MODEL, POLISHED_MD, TranscribeError, check_api_key
+from .transcriber import POLISHED_MD, TranscribeError, check_api_key
 from .widgets import MAIN_QSS, LevelMeter, RecordButton, TranscriptView, app_icon, clock
 
+TRANSCRIPT_LABELS = {**config.TRACK_LABELS, astra.TIMELINE: "说话人逐字稿"}
 STATUS_LABELS = {
     "recording": "录音中",
     "recorded": "待转写",
@@ -51,6 +56,7 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(app_icon())
         self.resize(1040, 700)
         self.setStyleSheet(MAIN_QSS + SEGMENT_QSS)  # scoped to this window and its dialogs, not the floating bar
+        self.image_dialog = ImageDialog(self)
         self._build()
         self._wire()
         self.refresh_key_status()
@@ -71,7 +77,7 @@ class MainWindow(QMainWindow):
         info.addWidget(self.key_label)
         sessions = config.sessions_dir()
         details = QLabel(
-            f"转写模型：<b>{MODEL}</b>　·　润色模型：<b>{polisher.MODEL}</b>　·　录音保存在："
+            f"润色模型：<b>{polisher.MODEL}</b>　·　录音保存在："
             f'<a href="{QUrl.fromLocalFile(str(sessions)).toString()}" style="color:#1a8f99;">{sessions}</a>'
         )
         details.setObjectName("muted")
@@ -82,6 +88,14 @@ class MainWindow(QMainWindow):
         info.addWidget(details)
         top.addLayout(info)
         top.addStretch()
+        self.speakers_btn = QPushButton("讲话人…")
+        self.speakers_btn.setToolTip("试听 Astra 提取的片段，标定本场姓名，管理后续录音的参考样本")
+        self.speakers_btn.clicked.connect(self.open_speakers)
+        self.speakers_btn.setVisible(self.c.settings.transcription_model == config.ASTRA_MODEL)
+        top.addWidget(self.speakers_btn)
+        image_btn = QPushButton("图片…")
+        image_btn.clicked.connect(self.open_images)
+        top.addWidget(image_btn)
         settings_btn = QPushButton("设置…")
         settings_btn.clicked.connect(self.open_settings)
         top.addWidget(settings_btn)
@@ -104,6 +118,14 @@ class MainWindow(QMainWindow):
             self.source_box.addItem(label, key)
         self.source_box.setCurrentIndex(list(SOURCES).index(self.c.settings.source))
         rl.addWidget(self.source_box)
+        rl.addWidget(QLabel("转写模型"))
+        self.model_box = QComboBox()
+        for key, label in config.TRANSCRIPTION_MODELS.items():
+            self.model_box.addItem(label, key)
+        self.model_box.setCurrentIndex(self.model_box.findData(self.c.settings.transcription_model))
+        self.model_box.setToolTip("传统转写按音轨输出。Astra 联合分析音轨，标注时间和说话人。\n"
+                                  "两种模型分别保存进度和结果，切换不会发起请求。")
+        rl.addWidget(self.model_box)
         layout.addWidget(rec)
 
         splitter = QSplitter(Qt.Horizontal)
@@ -128,8 +150,7 @@ class MainWindow(QMainWindow):
         copy_btn.setToolTip("复制当前显示的全部文字（原始转写或润色稿）。\n只复制一部分：在文本框里选中后按 Ctrl+C，或右键“复制”。")
         folder_btn = QPushButton("打开文件夹")
         self.transcribe_btn.setToolTip(
-            f"用 {MODEL} 转写（不做任何后处理）。\n"
-            "之前中断或失败时，跳过已转好的上传文件；未切分的录音会整段重转。")
+            "用选中的模型转写，不自动润色。中断后跳过该模型已完成的分段。")
         self.polish_btn = QPushButton("润色 / 继续")
         self.polish_btn.setObjectName("primary")
         self.polish_btn.setToolTip(
@@ -164,15 +185,26 @@ class MainWindow(QMainWindow):
 
         self.progress_label = QLabel("")
         self.progress_label.setObjectName("muted")
+        self.progress_label.hide()
         rlay.addWidget(self.progress_label)
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
         self.progress.setRange(0, 100)
+        self.progress.hide()
         rlay.addWidget(self.progress)
 
         self.text = TranscriptView()
         self.text.setStyleSheet("font-size: 11pt; line-height: 150%;")
         self.text.copied.connect(self.show_copied)
+        self.playback = PlaybackBar(self.text)
+        self.playback.error.connect(self.show_error)
+        self.correct_btn = QPushButton("修正讲话人…")
+        self.correct_btn.setToolTip("点击一段话或选中多段后修正讲话人，也可在逐字稿中右键修正")
+        self.correct_btn.clicked.connect(lambda: self.correct_speaker(self.text.selected_segments()))
+        self.text.correct_speaker.connect(self.correct_speaker)
+        self.text.timeline_changed.connect(self.update_correction_button)
+        self.playback.layout().addWidget(self.correct_btn)
+        rlay.addWidget(self.playback)
         self._copy_reset = QTimer(self)
         self._copy_reset.setSingleShot(True)
         self._copy_reset.timeout.connect(lambda: self.copy_btn.setText("复制"))
@@ -190,6 +222,7 @@ class MainWindow(QMainWindow):
         c = self.c
         self.record_btn.clicked.connect(c.toggle_recording)
         self.source_box.currentIndexChanged.connect(lambda _i: c.set_source(self.source_box.currentData()))
+        self.model_box.currentIndexChanged.connect(self.change_model)
         self.session_list.currentRowChanged.connect(lambda _r: self.show_selected())
         self.view_group.buttonClicked.connect(lambda _b: self.show_selected())
         self.transcribe_btn.clicked.connect(lambda: c.start_transcription(self.selected_session()))
@@ -215,6 +248,9 @@ class MainWindow(QMainWindow):
     # --- controller events ----------------------------------------------------------------
 
     def on_recording_changed(self, recording: bool) -> None:
+        if recording:
+            self.playback.pause()
+        self.playback.setEnabled(not recording)
         self.record_btn.set_recording(recording)
         self.source_box.setEnabled(not recording)
         if not recording:
@@ -265,6 +301,8 @@ class MainWindow(QMainWindow):
             self.progress.setValue(100)
             if event.get("mode") == "polish":
                 self.progress_label.setText(f"润色完成，已保存到 {POLISHED_MD}；可在右侧切换“原始转写 / 润色稿”对照。")
+            elif self.c.settings.transcription_model == config.ASTRA_MODEL:
+                self.progress_label.setText("Astra 转写完成。点击“讲话人…”试听、标定或核对自动匹配的姓名。")
             else:
                 self.progress_label.setText("转写完成，原始转写已保存到 transcript.md；需要润色时点击“润色 / 继续”。")
         elif kind == "error":
@@ -280,8 +318,21 @@ class MainWindow(QMainWindow):
             self.show_error(event["text"])
 
     def _set_busy(self, busy: bool) -> None:
-        for b in (self.transcribe_btn, self.polish_btn, self.redo_btn):
+        self.progress.setVisible(busy)
+        self.progress_label.show()
+        for b in (self.transcribe_btn, self.polish_btn, self.redo_btn, self.model_box, self.speakers_btn):
             b.setEnabled(not busy)
+
+    def change_model(self) -> None:
+        self.c.settings.transcription_model = self.model_box.currentData()
+        self.speakers_btn.setVisible(self.c.settings.transcription_model == config.ASTRA_MODEL)
+        self.c.save_settings()
+        self.c.transcribe_event.emit({"type": "clear"})
+        self.progress_label.clear()
+        self.progress_label.hide()
+        self.progress.setValue(0)
+        self.set_view("raw")
+        self.refresh_sessions()
 
     def view(self) -> str:
         return next(k for k, b in self.view_buttons.items() if b.isChecked())
@@ -300,13 +351,19 @@ class MainWindow(QMainWindow):
         for session in self.sessions:
             meta = read_meta(session)
             status = meta.get("status", "recorded")
+            model = self.c.settings.transcription_model
+            output = result_dir(session, model)
+            if model == config.ASTRA_MODEL and status != "recording":
+                status = read_meta(output).get("status", "recorded")
+                if status != "error":
+                    status = "transcribed" if (output / "transcript.md").exists() else "recorded"
             if session == self.c.worker_session and self.c.is_busy:
                 status = {"prepare": "preparing", "polish": "polishing"}.get(self.c.mode, "transcribing")
             secs = meta.get("duration_sec")
             length = f"   {clock(secs, hours=True)}" if secs else ""
             label = STATUS_LABELS.get(status, status)
             if status == "transcribed":
-                label = "已转写 · 已润色" if (session / POLISHED_MD).exists() else "已转写 · 未润色"
+                label = "已转写 · 已润色" if (output / POLISHED_MD).exists() else "已转写 · 未润色"
             item = QListWidgetItem(f"{session.name}{length}\n{label}")
             if status == "error":
                 item.setForeground(Qt.red)
@@ -324,10 +381,13 @@ class MainWindow(QMainWindow):
 
     def show_selected(self) -> None:
         session = self.selected_session()
+        self.playback.load(session)
         if session is None:
             self.text.setPlainText("还没有录音。点击上方红/青色圆形按钮开始录音。")
             return
-        raw, polished = session / "transcript.md", session / POLISHED_MD
+        model = self.c.settings.transcription_model
+        output = result_dir(session, model)
+        raw, polished = output / "transcript.md", output / POLISHED_MD
         live = session == self.c.worker_session and self.c.is_busy
         view = self.view()
         if live and (self.c.mode == "transcribe" and view == "raw" or self.c.mode == "polish" and view == "polished"):
@@ -346,13 +406,18 @@ class MainWindow(QMainWindow):
             self.text.setPlainText(raw.read_text(encoding="utf-8"))
             return
         meta = read_meta(session)
+        if model == config.ASTRA_MODEL and meta.get("status") != "recording":
+            meta = read_meta(output)
         status = meta.get("status")
         if status == "recording":
             hint = "录音中…"
         elif status == "preparing":
             hint = "正在合并和切分录音…"
         else:
-            hint = "录音已保存，还没有转写。点击“转写 / 继续”开始。"
+            hint = f"点击“转写 / 继续”，用 {self.model_box.currentText()} 处理这段录音。"
+            for other, label in config.TRANSCRIPTION_MODELS.items():
+                if other != model and (result_dir(session, other) / "transcript.md").exists():
+                    hint += f"\n\n已有 {label} 的转写稿，切换模型即可查看。"
         if meta.get("last_error"):
             hint += f"\n\n上次转写失败：{meta['last_error']}"
         self.text.setPlainText(hint)
@@ -369,7 +434,7 @@ class MainWindow(QMainWindow):
         else:
             if self.view() != "raw":
                 return
-            blocks = [f"【{TRACK_LABELS[t]}】\n{txt}" for t, txt in self.c.live_text.items() if txt]
+            blocks = [f"【{TRANSCRIPT_LABELS[t]}】\n{txt}" for t, txt in self.c.live_text.items() if txt]
             text = "\n\n".join(blocks) if blocks else "转写中…"
         self.text.set_text_preserving(text, follow_end=True)
 
@@ -378,7 +443,8 @@ class MainWindow(QMainWindow):
     def redo(self) -> None:
         session = self.selected_session()
         if session and QMessageBox.question(
-            self, "全部重新转写", "将丢弃这个会话已有的转写结果和润色稿并重新转写，确定吗？"
+            self, "全部重新转写", f"将丢弃本会话中 {self.model_box.currentText()} 的转写和润色稿并重新转写。"
+            "另一模型的结果会保留。确定吗？"
         ) != QMessageBox.Yes:
             return
         self.c.start_transcription(session, redo=True)
@@ -386,7 +452,7 @@ class MainWindow(QMainWindow):
     def polish(self) -> None:
         session = self.selected_session()
         redo = False
-        if session and (session / POLISHED_MD).exists():
+        if session and (result_dir(session, self.c.settings.transcription_model) / POLISHED_MD).exists():
             answer = QMessageBox.question(
                 self, "重新润色", "这个会话已经有润色稿。要丢弃它并重新润色吗？\n（原始转写不受影响）")
             if answer != QMessageBox.Yes:
@@ -402,7 +468,12 @@ class MainWindow(QMainWindow):
         self._copy_reset.start(1800)
 
     def open_folder(self) -> None:
-        os.startfile(self.selected_session() or config.sessions_dir())
+        session = self.selected_session()
+        if session:
+            output = result_dir(session, self.c.settings.transcription_model)
+            os.startfile(output if output.is_dir() else session)
+        else:
+            os.startfile(config.sessions_dir())
 
     def refresh_key_status(self) -> None:
         key, source = config.get_api_key()
@@ -416,6 +487,47 @@ class MainWindow(QMainWindow):
     def open_settings(self) -> None:
         SettingsDialog(self).exec()
         self.refresh_key_status()
+
+    def open_speakers(self) -> None:
+        self.playback.pause()
+        try:
+            dialog = SpeakerDialog(self.selected_session(), self)
+            dialog.exec()
+            dialog.deleteLater()
+            self.show_selected()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.show_error(f"无法打开讲话人库：{exc}")
+
+    def update_correction_button(self) -> None:
+        self.correct_btn.setVisible(self.c.settings.transcription_model == config.ASTRA_MODEL
+                                    and any(c.segment for c in self.text.timeline.rows))
+
+    def correct_speaker(self, segments: list[str]) -> None:
+        session = self.selected_session()
+        if not session or self.c.settings.transcription_model != config.ASTRA_MODEL:
+            return
+        if self.c.is_busy and session == self.c.worker_session:
+            QMessageBox.information(self, "修正讲话人", "请等本场转写或润色完成后再修正。")
+            return
+        if not segments:
+            QMessageBox.information(self, "修正讲话人", "请先点击一条发言或选中多条发言，也可右键点击发言修正。")
+            return
+        self.playback.pause()
+        bar = self.text.verticalScrollBar()
+        position = bar.value()
+        try:
+            dialog = SegmentDialog(result_dir(session, config.ASTRA_MODEL), segments, self)
+            if dialog.exec() and self.selected_session() == session:
+                self.show_selected()
+                bar.setValue(position)
+            dialog.deleteLater()
+        except (OSError, ValueError) as exc:
+            self.show_error(f"无法修正讲话人：{exc}")
+
+    def open_images(self) -> None:
+        self.image_dialog.showNormal()
+        self.image_dialog.raise_()
+        self.image_dialog.activateWindow()
 
     def show_and_raise(self) -> None:
         self.showNormal()
@@ -436,6 +548,7 @@ class MainWindow(QMainWindow):
             self.visibility_changed.emit(self.isVisible() and not self.isMinimized())
 
     def closeEvent(self, event) -> None:
+        self.playback.pause()
         # Closing the main window keeps the app (floating window + tray) running,
         # except when the app itself is quitting (Qt 6 quit() closes every window first).
         if self.quitting:
@@ -493,7 +606,8 @@ class SettingsDialog(QDialog):
         self.vocab_edit = QPlainTextEdit(s.vocabulary)
         self.vocab_edit.setPlaceholderText("每行一个词，例如：\nKubernetes\nPHS Epic\nJIRA")
         form.addRow("自定义词汇\n（每行一个）", self.vocab_edit)
-        hint = QLabel("自定义词汇会作为 keywords 发给 gpt-transcribe，最多取前 100 个；< > 会被自动去掉。")
+        hint = QLabel("两种转写模型共用语言、场景和词汇。传统转写使用 keywords，Astra 用词表核对拼写。"
+                      "词汇去重后最多取 100 个，自动去掉尖括号。")
         hint.setObjectName("muted")
         hint.setWordWrap(True)
         form.addRow("", hint)
@@ -530,7 +644,7 @@ class SettingsDialog(QDialog):
             self._msg(f"保存失败：{exc}", False)
             return
         self.key_edit.clear()
-        self._msg("已保存到 Windows 凭据管理器，下次转写立即生效。", True)
+        self._msg("已保存到 Windows 凭据管理器，下次 OpenAI 请求时生效。", True)
         self.refresh_key_state()
 
     def delete_key(self) -> None:

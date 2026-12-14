@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap
-from PySide6.QtWidgets import QAbstractButton, QPlainTextEdit, QWidget
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap, QTextCursor, QTextFormat
+from PySide6.QtWidgets import QAbstractButton, QPlainTextEdit, QTextEdit, QWidget
 
 from . import clipboard
+from .timeline import Timeline
 
 ACCENT = QColor("#1fa9b5")
 RECORD = QColor("#e5534b")
@@ -117,13 +118,75 @@ class TranscriptView(QPlainTextEdit):
     """Read-only text box whose Ctrl+C / context-menu copy writes the clipboard immediately."""
 
     copied = Signal(int)  # number of characters copied
+    jump = Signal(int)
+    timeline_changed = Signal()
+    correct_speaker = Signal(object)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setReadOnly(True)
+        self.timeline = Timeline("")
+        self._active = []
+        self._target = None
+
+    def setPlainText(self, text: str) -> None:
+        super().setPlainText(text)
+        self.timeline = Timeline(text)
+        self._active = []
+        self._target = None
+        self.setExtraSelections([])
+        self.timeline_changed.emit()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        row = self.cursorForPosition(event.position().toPoint()).blockNumber()
+        cue = self.timeline.at_row(row)
+        if cue and event.button() == Qt.LeftButton:
+            self.jump.emit(cue.start)
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def follow_time(self, ms: int, track: str | None, follow: bool, force=False) -> None:
+        active = self.timeline.active(ms, track)
+        target = (active[0] if active[0].track else active[-1]) if active else self.timeline.near_gap(ms)
+        if active == self._active and target == self._target and not force:
+            return
+        self._active = active
+        self._target = target
+        selections = []
+        for cue in active:
+            # Traditional transcripts can contain a whole meeting in one paragraph.
+            last = cue.first if cue.track else cue.last
+            for row in range(cue.first, last + 1):
+                section = QTextEdit.ExtraSelection()
+                section.cursor = QTextCursor(self.document().findBlockByNumber(row))
+                if cue.track:
+                    section.cursor.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 10)
+                else:
+                    section.cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                section.format.setBackground(QColor("#d7f3f5"))
+                section.format.setProperty(QTextFormat.FullWidthSelection, True)
+                selections.append(section)
+        self.setExtraSelections(selections)
+        if not target or not follow or self.textCursor().hasSelection():
+            return
+        # Scroll without moving the user's text cursor or stealing keyboard focus.
+        block = self.document().findBlockByNumber(target.first)
+        y = self.blockBoundingGeometry(block).translated(self.contentOffset()).top()
+        if force or y < 0 or y > self.viewport().height() * .6:
+            offset = self.viewport().height() // (3 * self.fontMetrics().lineSpacing())
+            self.verticalScrollBar().setValue(max(0, block.firstLineNumber() - offset))
 
     def selected_text(self) -> str:
         return self.textCursor().selectedText().replace(" ", "\n")  # Qt marks paragraph breaks with U+2029
+
+    def selected_segments(self, row: int | None = None) -> list[str]:
+        cursor = self.textCursor()
+        first = self.document().findBlock(cursor.selectionStart()).blockNumber()
+        last = self.document().findBlock(max(cursor.selectionStart(), cursor.selectionEnd() - 1)).blockNumber()
+        if row is not None and not first <= row <= last:
+            first = last = row
+        return [cue.segment for cue in self.timeline.rows if cue.segment
+                and cue.first <= last and cue.last >= first]
 
     def copy_selection(self) -> None:
         text = self.selected_text()
@@ -143,6 +206,14 @@ class TranscriptView(QPlainTextEdit):
 
     def contextMenuEvent(self, event) -> None:
         menu = self.createStandardContextMenu()
+        row = self.cursorForPosition(event.pos()).blockNumber()
+        segments = self.selected_segments(row)
+        if segments:
+            before = menu.actions()[0]
+            action = menu.addAction("修正本段讲话人…" if len(segments) == 1 else f"修正所选 {len(segments)} 段讲话人…")
+            action.triggered.connect(lambda: self.correct_speaker.emit(segments))
+            menu.insertAction(before, action)
+            menu.insertSeparator(before)
         for action in menu.actions():
             if action.objectName() == "edit-copy" or action.shortcut() == QKeySequence(QKeySequence.Copy):
                 try:

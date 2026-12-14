@@ -28,6 +28,17 @@ DEFAULT_CONTEXT = (
 
 SOURCES = {"microphone": "麦克风", "system": "系统声音", "both": "麦克风 + 系统声音"}
 TRACK_LABELS = {"microphone": "麦克风", "system": "系统声音"}
+TRANSCRIBE_MODEL = "gpt-transcribe"
+ASTRA_MODEL = "gpt-6.3-astra"
+TRANSCRIPTION_MODELS = {
+    TRANSCRIBE_MODEL: "传统转写 · gpt-transcribe",
+    ASTRA_MODEL: "GPT-6.3 Astra · 区分说话人",
+}
+
+
+def result_dir(session: Path, model: str) -> Path:
+    """Keep legacy sessions readable and each model's draft, resume and polish files together."""
+    return session / "astra" if model == ASTRA_MODEL else session
 
 
 def data_dir() -> Path:
@@ -52,6 +63,7 @@ class Settings:
     floating: bool = True  # show the floating bar while the main window is hidden
     float_x: int = -1
     float_y: int = -1
+    transcription_model: str = TRANSCRIBE_MODEL
 
     @classmethod
     def load(cls) -> "Settings":
@@ -69,6 +81,8 @@ class Settings:
         settings = cls(**values)
         if settings.source not in SOURCES:
             settings.source = "both"
+        if settings.transcription_model not in TRANSCRIPTION_MODELS:
+            settings.transcription_model = TRANSCRIBE_MODEL
         if not settings.context.strip():
             settings.context = DEFAULT_CONTEXT
         return settings
