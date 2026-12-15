@@ -68,6 +68,10 @@ class ImageDialog(QDialog):
         self.mode.addItems(("生成图片", "编辑图片"))
         form.addRow("操作", self.mode)
 
+        self.model = QComboBox()
+        self.model.addItems(imaging.MODELS)
+        form.addRow("模型", self.model)
+
         self.source_edit = QLineEdit()
         self.source_edit.setReadOnly(True)
         self.source_edit.setPlaceholderText("PNG、JPEG 或 WebP")
@@ -104,10 +108,6 @@ class ImageDialog(QDialog):
         self.background.setToolTip("透明背景支持 PNG 和 WebP。")
         form.addRow("背景", self.background)
 
-        model = QLabel(imaging.MODEL)
-        model.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        model.setObjectName("muted")
-        form.addRow("模型", model)
         body.addWidget(self.inputs, 2)
         self.preview = ImagePreview()
         body.addWidget(self.preview, 3)
@@ -181,6 +181,7 @@ class ImageDialog(QDialog):
 
         prompt = self.prompt.toPlainText()
         options = {
+            "model": self.model.currentText(),
             "source": source,
             "size": self.size.currentText(),
             "quality": self.quality.currentText(),

@@ -30,21 +30,29 @@ def test_generation_uses_image_endpoint_and_defaults():
     assert result == imaging.ImageResult(b"png-result", "png")
 
 
-def test_edit_uploads_source_and_output_options(tmp_path):
+def test_generation_uses_selected_model():
+    http = Mock()
+    http.post.return_value = response(encoded_image(b"png-result"))
+    imaging.create_image("Draw a tree", "shared-key", model="gpt-image-2.5-sunburst", http=http)
+    assert http.post.call_args.kwargs["json"]["model"] == "gpt-image-2.5-sunburst"
+
+
+@pytest.mark.parametrize("model", ["gpt-image-2.5-sunburst", "gpt-image-2.6-sunburst"])
+def test_edit_uploads_source_and_output_options(tmp_path, model):
     source = tmp_path / "source.JPG"
     source.write_bytes(b"source-image")
 
     def post(url, *, headers, timeout, data, files):
         assert url == "https://api.openai.com/v1/images/edits"
         assert headers == {"Authorization": "Bearer shared-key"}
-        assert data == {"model": imaging.MODEL, "prompt": "Crop the image", "size": "1536x864",
+        assert data == {"model": model, "prompt": "Crop the image", "size": "1536x864",
                         "quality": "max", "output_format": "webp", "background": "transparent"}
         name, stream, mime_type = files["image[]"]
         assert (name, stream.read(), mime_type) == (source.name, b"source-image", "image/jpeg")
         return response(encoded_image(b"edited", "webp"))
 
     result = imaging.create_image(
-        "Crop the image", "shared-key", source=source, size="1536 × 864", quality="max",
+        "Crop the image", "shared-key", model=model, source=source, size="1536 × 864", quality="max",
         output_format="webp", background="transparent", http=SimpleNamespace(post=post),
     )
     assert result == imaging.ImageResult(b"edited", "webp")
@@ -52,6 +60,7 @@ def test_edit_uploads_source_and_output_options(tmp_path):
 
 
 @pytest.mark.parametrize("options", [
+    {"model": "unknown"},
     {"size": "0x1024"}, {"size": "1025x1024"}, {"size": "512x512"},
     {"size": "2048x512"}, {"size": "3840x3840"}, {"size": "3856x2048"},
     {"output_format": "jpeg", "background": "transparent"},

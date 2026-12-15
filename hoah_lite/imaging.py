@@ -1,4 +1,4 @@
-"""OpenAI Image API client for GPT-Image-2.6 Sunburst."""
+"""OpenAI Image API client for Sunburst models."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from pathlib import Path
 
 import requests
 
-MODEL = "gpt-image-2.6-sunburst"
+DEFAULT_MODEL = "gpt-image-2.6-sunburst"
+MODELS = (DEFAULT_MODEL, "gpt-image-2.5-sunburst")
 API_URL = "https://api.openai.com/v1/images"
 QUALITIES = ("auto", "low", "medium", "high", "xhigh", "max")
 FORMATS = ("png", "jpeg", "webp", "svg", "gif")
@@ -49,6 +50,7 @@ def create_image(
     prompt: str,
     api_key: str,
     *,
+    model: str = DEFAULT_MODEL,
     source: Path | None = None,
     size: str = "auto",
     quality: str = "auto",
@@ -60,12 +62,14 @@ def create_image(
     prompt = prompt.strip()
     if not 1 <= len(prompt) <= 32_000:
         raise ImageError("提示词长度须为 1 到 32,000 个字符。")
+    if model not in MODELS:
+        raise ImageError("请选择有效的图片模型。")
     if quality not in QUALITIES or output_format not in FORMATS or background not in BACKGROUNDS:
         raise ImageError("请选择有效的质量、格式和背景选项。")
     if background == "transparent" and output_format not in TRANSPARENT_FORMATS:
         raise ImageError("透明背景请选择 PNG 或 WebP 格式。")
     data = {
-        "model": MODEL,
+        "model": model,
         "prompt": prompt,
         "size": normalize_size(size),
         "quality": quality,
