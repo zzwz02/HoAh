@@ -296,7 +296,9 @@ def run_session(session_dir: Path, settings: Settings, api_key: str, emit: Emit,
     errors = speakers.extract(output, merged, state)
     emit({"type": "stage", "text": "正在本地检索讲话人声纹…"})
     try:
-        speakers.recognize(output, state)
+        speakers.recognize(output, state, progress=lambda done, total: emit({
+            "type": "progress", "text": f"正在本地逐段声纹复核 {done}/{total}",
+            "done": done, "total": max(1, total), "busy": False}))
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         state["index_warning"] = f"本地声纹检索失败，原稿已保留。{exc}"
     transcriber.save_state(output, state)

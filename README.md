@@ -1,6 +1,6 @@
 # HoAh-lite
 
-Windows 桌面录音与转写工具。支持麦克风和系统声音双轨录制、逐字稿同步回放、讲话人校对、本地声纹检索（RAG）、文字润色和图片生成与编辑。
+Windows 桌面录音与转写工具。支持麦克风和系统声音双轨录制、逐字稿同步回放、文字润色和图片生成与编辑。使用 GPT-6.3 Astra 转写时，可用 ERes2NetV2 在本机识别已标定的讲话人，并逐段复核发言归属。
 
 ## 安装与更新
 
@@ -23,7 +23,7 @@ git pull --ff-only
 
 如果 pip 默认源连接较慢，可在安装命令末尾追加 `-i https://repo.huaweicloud.com/repository/pypi/simple/`，仅本次安装使用该镜像。
 
-录音、回放、逐段校对和本地声纹检索无需 API Key。转写、润色、Astra 复核和图片功能在“设置…”中配置 OpenAI API Key。自动识别已标定的讲话人还需要按下文安装 WeSpeaker 权重。
+录音、回放、逐段校对和本地声纹检索无需 API Key。转写、润色、Astra 复核和图片功能在“设置…”中配置 OpenAI API Key。自动识别和逐段声纹复核需要安装 ERes2NetV2 权重。
 
 ## 界面
 - **悬浮条**：主窗口隐藏时出现的小条（录音按钮 + 计时 + 状态），置顶、不占任务栏，可拖动。双击打开主窗口；右键可开始/停止录音、切换音源、隐藏悬浮条、退出。
@@ -78,19 +78,36 @@ git pull --ff-only
 
 ## 本地声纹检索（RAG）
 
-### 安装声纹模型
+### 安装 ERes2NetV2 中文声纹模型
 
-`requirements.txt` 包含 `sherpa-onnx`、`sherpa-onnx-core` 和 NumPy。程序在 CPU 上计算 256 维声纹向量，使用 NumPy 比较余弦相似度，使用 Python 自带的 SQLite 缓存向量和反馈。无需部署向量数据库服务。
+`requirements.txt` 包含 `sherpa-onnx`、`sherpa-onnx-core` 和 NumPy。ERes2NetV2 在 CPU 上计算 192 维声纹向量，使用 NumPy 比较余弦相似度，使用 Python 自带的 SQLite 缓存向量和反馈。无需部署向量数据库服务。
 
-首次配置时，下载 [WeSpeaker 中文模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_zh_cnceleb_resnet34.onnx) 并保持文件名不变。程序优先读取项目根目录的 `models\`，其次读取 `%LOCALAPPDATA%\HoAhLite\models\`。权重不随 Git 分发。若模型已在下载目录，可在项目根目录执行以下命令。
+1. 在主窗口选择 Astra，打开“讲话人…” → “讲话人库”。如果已显示 ERes2NetV2，跳过安装。
+2. 点击“安装 ERes2NetV2 中文声纹模型”。程序优先导入 Windows 下载目录中的同名文件，也可从 Hugging Face 或 GitHub 下载约 71 MB 的权重。仓库不包含权重文件。
+3. 程序校验 SHA-256 和输出维度后，用已启用的 WAV 样本建立索引。已标定的姓名和录音会保留，无需重新标定。
+
+若网络受限，可以手动下载 [ERes2NetV2 中文模型](https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx)，保留默认文件名放在“下载”目录后重试。程序优先读取项目根目录的 `models\`，其次读取 `%LOCALAPPDATA%\HoAhLite\models\`。也可在项目根目录安装并检查模型。
 
 ```powershell
-New-Item -ItemType Directory -Force -Path .\models | Out-Null
-Copy-Item -LiteralPath "$HOME\Downloads\wespeaker_zh_cnceleb_resnet34.onnx" -Destination .\models\
+.\.venv\Scripts\python.exe -c "from hoah_lite.voice_index import install_model; print(install_model())"
 .\.venv\Scripts\python.exe -c "from hoah_lite.voice_index import Encoder; e = Encoder(); print(e.net.dim if e.net is not None else e.warning or 'Model not found')"
 ```
 
-输出 `256` 表示模型已加载。若文件缺失或加载失败，程序仅提供离线声学特征候选，不自动填入姓名。请检查模型文件名、目录和项目虚拟环境中的依赖。
+输出 `192` 表示模型已加载。若文件缺失或加载失败，程序仅提供离线声学特征候选，不自动填入姓名，也不生成逐段复核建议。
+
+### 逐段声纹复核
+
+安装模型并启用已标定的样本后，Astra 转写完成时自动复核。历史录音有两种本地操作，都无需再次调用 Astra。
+
+| 目的 | 操作 | 结果 |
+| --- | --- | --- |
+| 只检查发言归属 | 打开逐字稿，点“逐段声纹复核” | 标出待确认的语段，保留现有姓名和正文 |
+| 用最新样本更新自动姓名 | 在“讲话人…”里点“本场重新匹配” | 更新自动姓名并逐段复核，保留人工标定和逐段修正 |
+
+- 程序按原始时间戳和音轨逐段计算声纹，跳过不足 2 秒、重叠、听不清、音质不合格或已人工修正的发言。超过 8 秒的发言比较前后两个时间片。候选分数过低、与次选差距过小或不同片段判断不一致时不提示。
+- 红色表示原归属与声纹候选冲突，黄色表示缺少可比对的原姓名且找到候选。分数是相似度。用下拉列表定位语段，点“回听”核对，再点“处理…”采纳建议、确认原归属或手工修正。
+- 复核不会自动改名或追加样本。人工确认后该段不再提示。通过“修正讲话人…”恢复原始编号后可重新复核。逐段复核只在会话状态中保存结果，不另存每段录音。
+- 手工修正后，若新讲话人没有试听片段，打开“讲话人…” → “本场标定”会从已修正的清晰单轨发言中提取片段。回听后点击“确认姓名并追加样本”，才能用于后续跨会话检索。
 
 ### 建库与更新
 

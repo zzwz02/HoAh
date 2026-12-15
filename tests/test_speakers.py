@@ -172,14 +172,14 @@ def write_wav(path, frequency):
     return path
 
 
-def test_local_wespeaker_if_installed(tmp_path):
+def test_local_eres2netv2_if_installed(tmp_path):
     if not voice_index.model_path().is_file():
-        pytest.skip("Local WeSpeaker weights unavailable")
+        pytest.skip("Local ERes2NetV2 weights unavailable")
     model = voice_index.Encoder()
     assert model.net is not None, model.warning
     wav = write_wav(tmp_path / "input.wav", 277)
     vector = model.encode(wav)
-    assert vector.shape == (256,)
+    assert vector.shape == (192,)
     assert np.dot(vector, model.encode(wav)) == pytest.approx(1, abs=1e-5)
 
 

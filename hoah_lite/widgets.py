@@ -128,12 +128,16 @@ class TranscriptView(QPlainTextEdit):
         self.timeline = Timeline("")
         self._active = []
         self._target = None
+        self._play_marks = []
+        self._review_marks = []
 
     def setPlainText(self, text: str) -> None:
         super().setPlainText(text)
         self.timeline = Timeline(text)
         self._active = []
         self._target = None
+        self._play_marks = []
+        self._review_marks = []
         self.setExtraSelections([])
         self.timeline_changed.emit()
 
@@ -166,7 +170,8 @@ class TranscriptView(QPlainTextEdit):
                 section.format.setBackground(QColor("#d7f3f5"))
                 section.format.setProperty(QTextFormat.FullWidthSelection, True)
                 selections.append(section)
-        self.setExtraSelections(selections)
+        self._play_marks = selections
+        self.setExtraSelections(self._play_marks + self._review_marks)
         if not target or not follow or self.textCursor().hasSelection():
             return
         # Scroll without moving the user's text cursor or stealing keyboard focus.
@@ -175,6 +180,21 @@ class TranscriptView(QPlainTextEdit):
         if force or y < 0 or y > self.viewport().height() * .6:
             offset = self.viewport().height() // (3 * self.fontMetrics().lineSpacing())
             self.verticalScrollBar().setValue(max(0, block.firstLineNumber() - offset))
+
+    def mark_review(self, items: dict) -> None:
+        self._review_marks = []
+        for cue in self.timeline.rows:
+            item = items.get(cue.segment)
+            if not item:
+                continue
+            mark = QTextEdit.ExtraSelection()
+            mark.cursor = QTextCursor(self.document().findBlockByNumber(cue.first))
+            mark.cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+            conflict = item["type"] == "conflict"
+            mark.format.setBackground(QColor("#ffe0db" if conflict else "#fff1c7"))
+            mark.format.setForeground(QColor("#a22e20" if conflict else "#805812"))
+            self._review_marks.append(mark)
+        self.setExtraSelections(self._play_marks + self._review_marks)
 
     def selected_text(self) -> str:
         return self.textCursor().selectedText().replace(" ", "\n")  # Qt marks paragraph breaks with U+2029

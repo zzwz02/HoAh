@@ -8,7 +8,7 @@ import re
 import uuid
 from pathlib import Path
 
-from . import audio, config, transcriber, voice_index
+from . import audio, config, segment_review, transcriber, voice_index
 from .timeline import HEADER, milliseconds
 
 SAMPLE_LIMIT = 3
@@ -105,7 +105,8 @@ def index() -> voice_index.Index:
     return voice_index.Index(library(), profile_path)
 
 
-def recognize(output: Path, state: dict, lookup: voice_index.Index | None = None) -> None:
+def recognize(output: Path, state: dict, lookup: voice_index.Index | None = None, *, progress=None) -> None:
+    state.pop("segment_review", None)
     if lookup is None:
         if not any(p["enabled"] for p in library().values()):
             state["recognition"] = {}
@@ -127,6 +128,42 @@ def recognize(output: Path, state: dict, lookup: voice_index.Index | None = None
     if lookup.skipped_references or lookup.skipped > before:
         state["index_warning"] += (f" 已跳过无效样本，库内 {lookup.skipped_references} 个，"
                                    f"本场 {lookup.skipped - before} 个。")
+    if lookup.vectors and lookup.encoder.version.startswith(voice_index.MODEL + ":"):
+        try:
+            state["segment_review"] = segment_review.review(output, state, lookup, names(state), progress)
+        except (audio.AudioError, OSError, RuntimeError, ValueError) as exc:
+            state["index_warning"] += f" 逐段声纹复核未完成。{exc}"
+
+
+def review_session(output: Path, progress=None) -> dict:
+    """Check an existing transcript without rematching global aliases or rewriting Markdown."""
+    state = transcriber.load_state(output)
+    if "timeline" not in state.get("tracks", {}) or not (output / "transcript.md").is_file():
+        raise ValueError("请先完成本场 Astra 转写。")
+    result = segment_review.review(output, state, index(), names(state), progress)
+    latest = transcriber.load_state(output)
+    if latest != state:
+        raise ValueError("本场标注已更新，请重新复核。")
+    state["segment_review"] = result
+    transcriber.save_state(output, state)
+    return result
+
+
+def review_items(state: dict) -> dict:
+    items = state.get("segment_review", {}).get("items", {})
+    if not items:
+        return {}
+    try:
+        people = library()
+    except (OSError, ValueError):
+        return {}
+    active = {(key, person["name"], sample["key"]) for key, person in people.items()
+              if person["enabled"] for sample in person["samples"]}
+    display = names(state)
+    return {k: item for k, item in items.items()
+            if k not in state.get("segment_verified", {}) and k not in state.get("segment_speakers", {})
+            and display.get(item["label"], "") == item["current"]
+            and (item["suggestion"]["id"], item["suggestion"]["name"], item["suggestion"]["clip"]) in active}
 
 
 def refresh(output: Path, lookup: voice_index.Index) -> bool:
@@ -208,6 +245,8 @@ def _sample_options(state: dict) -> dict:
             for label, clip in part.get("voices", {}).items():
                 options.setdefault(label, []).append(clip)
     excluded = _excluded_samples(state)
+    for target, clip in segment_review.corrected_clips(state):
+        options.setdefault(target, []).append(clip)
     return {label: [clip for clip in clips if (label, round(clip[1] * 1000)) not in excluded]
             for label, clips in options.items()}
 
@@ -340,18 +379,36 @@ def correct_segments(output: Path, segments: list[str], target: str | None, *, n
     elif target not in (None, "UNKNOWN") and target not in labels:
         raise ValueError("请先选择本场讲话人。")
     overrides = state.setdefault("segment_speakers", {})
+    verified = state.setdefault("segment_verified", {})
     changes = {}
+    invalidated = set()
     for key in segments:
-        previous = original[key][0]
+        previous, start = original[key]
+        old_target = overrides.get(key, previous)
+        if target:
+            verified[key] = target
+        else:
+            verified.pop(key, None)
         changes[key] = target or previous
+        if changes[key] != old_target:
+            invalidated.add((old_target, start))
         if changes[key] == previous:
             overrides.pop(key, None)
         else:
             overrides[key] = target
-    excluded = _excluded_samples(state)
+    excluded = _excluded_samples(state) | invalidated
     for label, samples in state.get("samples", {}).items():
         samples[:] = [s for s in samples if (label, round(s["start"] * 1000)) not in excluded]
     save_names(output, state, changes)
+
+
+def keep_segment(output: Path, key: str) -> None:
+    state = transcriber.load_state(output)
+    item = review_items(state).get(key)
+    if not item:
+        raise ValueError("该复核建议已失效。")
+    state.setdefault("segment_verified", {})[key] = item["label"]
+    transcriber.save_state(output, state)
 
 
 def render(text: str, state: dict, changes: dict | None = None) -> str:

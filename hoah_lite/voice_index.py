@@ -4,15 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import tempfile
 import wave
 from contextlib import closing
 from pathlib import Path
 
 import numpy as np
+import requests
 
 from . import config
 
-MODEL = "wespeaker_zh_cnceleb_resnet34.onnx"
+MODEL = "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx"
+DIM = 192
+MODEL_HASHES = {
+    "eda0bf86422a9725a3523d5a1d3d75dedf340664e0ba65cfc1c7b2a78b6cf0b5",
+    "bf1a75b9930474cf3389ef415e6e5d38ca96fea4a3a00f7e301d080a58ee2239",
+}
+MODEL_URLS = (
+    "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/" + MODEL,
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/" + MODEL,
+)
 FALLBACK = "MFCC-v1"
 # Conservative initial gates, not probabilities or calibrated error rates.
 AUTO_SCORE = 0.65
@@ -25,14 +36,57 @@ def model_path() -> Path:
     return local if local.is_file() else config.data_dir() / "models" / MODEL
 
 
+def _verified_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest not in MODEL_HASHES:
+        raise ValueError("权重 SHA-256 校验失败。")
+    return digest
+
+
+def install_model() -> Path:
+    """Import an existing download or fetch only the public weights, then publish atomically."""
+    dest = model_path()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    downloaded = Path.home() / "Downloads" / MODEL
+    errors = []
+    for source in ([downloaded] if downloaded.is_file() else []) + list(MODEL_URLS):
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".onnx", delete=False) as stream:
+                tmp = Path(stream.name)
+                if isinstance(source, Path):
+                    stream.write(source.read_bytes())
+                else:
+                    with requests.get(source, stream=True, timeout=(8, 40)) as response:
+                        response.raise_for_status()
+                        for chunk in response.iter_content(1024 * 256):
+                            stream.write(chunk)
+                            if stream.tell() > 80_000_000:
+                                raise ValueError("权重文件过大。")
+            _verified_digest(tmp)
+            _load(tmp)
+            tmp.replace(dest)
+            return dest
+        except (OSError, ValueError, RuntimeError, requests.RequestException) as exc:
+            errors.append(str(exc))
+        finally:
+            if tmp:
+                tmp.unlink(missing_ok=True)
+    raise ValueError(f"无法安装 ERes2NetV2。可下载 {MODEL} 到下载目录后重试。{errors[-1][:160]}")
+
+
 def _load(path: Path):
     import sherpa_onnx
 
     options = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
         model=str(path), num_threads=2, debug=False, provider="cpu")
     if not options.validate():
-        raise ValueError("WeSpeaker 配置无效。")
-    return sherpa_onnx.SpeakerEmbeddingExtractor(options)
+        raise ValueError("ERes2NetV2 配置无效。")
+    net = sherpa_onnx.SpeakerEmbeddingExtractor(options)
+    if net.dim != DIM:
+        raise ValueError("ERes2NetV2 声纹维度不匹配。")
+    return net
 
 
 def _unit(x: np.ndarray) -> np.ndarray:
@@ -47,6 +101,10 @@ def _read(path: Path) -> np.ndarray:
         if (wav.getnchannels(), wav.getframerate(), wav.getsampwidth()) != (1, 16000, 2):
             raise ValueError("只支持 16 kHz 单声道 16 位 WAV 样本。")
         x = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(np.float32) / 32768
+    return _validate(x)
+
+
+def _validate(x: np.ndarray) -> np.ndarray:
     if x.size < 24000 or np.mean(np.abs(x) >= .999) > .03:
         raise ValueError("样本太短或削波过多。")
     rms = np.sqrt(np.mean(x[:x.size // 320 * 320].reshape(-1, 320) ** 2, axis=1))
@@ -84,17 +142,24 @@ class Encoder:
     def __init__(self):
         self.net = None
         self.version = FALLBACK
-        self.warning = ""
+        self.warning = "未安装 ERes2NetV2，当前仅提供离线候选。请在讲话人库中安装模型。"
         path = model_path()
         if path.is_file():
             try:
+                digest = _verified_digest(path)
                 self.net = _load(path)
-                self.version = f"{MODEL}:{path.stat().st_mtime_ns}"
+                self.version = f"{MODEL}:{digest}"
+                self.warning = ""
             except (ImportError, RuntimeError, OSError, ValueError) as exc:
-                self.warning = f"WeSpeaker 加载失败，已改用离线特征。{exc}"
+                self.warning = f"ERes2NetV2 加载失败，已改用离线特征。{exc}"
 
     def encode(self, path: Path) -> np.ndarray:
-        x = _read(path)
+        return self._encode(_read(path))
+
+    def encode_pcm(self, pcm: np.ndarray) -> np.ndarray:
+        return self._encode(_validate(pcm.astype(np.float32) / 32768))
+
+    def _encode(self, x: np.ndarray) -> np.ndarray:
         if self.net is None:
             return _mfcc(x)
         stream = self.net.create_stream()
@@ -191,6 +256,9 @@ class Index:
                 queries.append(self.encoder.encode(path))
             except (OSError, EOFError, wave.Error, ValueError):
                 self.skipped += 1
+        return self.rank(queries)
+
+    def rank(self, queries: list[np.ndarray], expected: str | None = None) -> dict:
         if not queries or not self.vectors:
             return {}
         q = np.stack(queries)
@@ -211,4 +279,7 @@ class Index:
         auto = (neural and first["score"] >= AUTO_SCORE and lead >= MIN_GAP and consistent
                 and not confused and float(min(scores[first["id"]])) >= .50)
         status = "auto" if auto else "unknown" if neural and first["score"] < REVIEW_SCORE else "review"
-        return {"top": ranking[:3], "status": status, "count": len(queries), "confusion": confused}
+        result = {"top": ranking[:3], "status": status, "count": len(queries), "confusion": confused}
+        if expected in scores:
+            result["expected_score"] = round(float(np.mean(scores[expected])), 4)
+        return result

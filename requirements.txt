@@ -3,7 +3,7 @@ audioop-lts==0.2.2; python_version >= "3.13"
 imageio-ffmpeg==0.7.0
 SoundCard==0.4.6
 
-# Local speaker RAG: WeSpeaker embeddings and NumPy cosine search.
+# Local speaker RAG: ERes2NetV2 embeddings and NumPy cosine search.
 # sqlite3 ships with Python. See README.md for the separate ONNX weights.
 numpy>=2.0
 sherpa-onnx==2.0.4

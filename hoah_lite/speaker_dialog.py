@@ -38,8 +38,19 @@ class SegmentDialog(QDialog):
         layout = QVBoxLayout(self)
         summary = "、".join(segments[:6]) + ("…" if len(segments) > 6 else "")
         layout.addWidget(QLabel(f"已选 {len(segments)} 段（{summary}）"))
+        item = speakers.review_items(state).get(segments[0]) if len(segments) == 1 else None
         self.target = QComboBox()
         self.target.addItem("请选择正确的讲话人", "")
+        if item:
+            best = item["suggestion"]
+            current = item["current"] or item["label"]
+            score = item.get("expected_score")
+            hint = f"原归属 {current}" + (f"（{score:.3f}）" if score is not None else "")
+            layout.addWidget(_hint(hint + f"  ·  声纹建议 {best['name']}（{best['score']:.3f}）"
+                                   "\n相似度仅供比较。请回听后确认。"))
+            self.target.addItem(f"采纳声纹建议 · {best['name']}", "accept_suggestion")
+            self.target.addItem(f"确认原归属 · {current}", "keep")
+            self.suggested_name = best["name"]
         display = speakers.names(state)
         for label in speakers.session_labels(state):
             self.target.addItem(f"{label}   {display.get(label) or '未标定'}", label)
@@ -81,8 +92,14 @@ class SegmentDialog(QDialog):
     def save(self):
         target = self.target.currentData()
         try:
-            speakers.correct_segments(self.output, self.segments, None if target == "restore" else target,
-                                      name=self.name.text().strip() if target == "new" else "")
+            if target == "keep":
+                speakers.keep_segment(self.output, self.segments[0])
+            else:
+                name = self.name.text().strip() if target == "new" else ""
+                if target == "accept_suggestion":
+                    name = self.suggested_name
+                speakers.correct_segments(self.output, self.segments, None if target == "restore" else target,
+                                          name=name)
         except (OSError, ValueError) as exc:
             self.error.setText(str(exc))
             self.error.show()
@@ -172,6 +189,9 @@ class SpeakerDialog(QDialog):
         lib = QVBoxLayout(library)
         self.summary = _hint("")
         lib.addWidget(self.summary)
+        self.install_btn = QPushButton("安装 ERes2NetV2 中文声纹模型（约 71 MB）")
+        self.install_btn.clicked.connect(self.install_model)
+        lib.addWidget(self.install_btn)
         self.profiles = QListWidget()
         lib.addWidget(self.profiles)
         self.lib_clips = QComboBox()
@@ -265,7 +285,9 @@ class SpeakerDialog(QDialog):
                 self.candidates.addItem(f"{i}.  {item['name']}    {item['score']:.3f}", item)
             status = {"auto": "自动匹配", "review": "请核对", "unknown": "可能为新人"}.get(result.get("status"))
             if items:
-                engine = "离线特征" if self.state.get("encoder") == voice_index.FALLBACK else "WeSpeaker"
+                version = self.state.get("encoder", "")
+                engine = ("离线特征" if version == voice_index.FALLBACK else
+                          "ERes2NetV2" if version.startswith(voice_index.MODEL) else "历史结果，请重新匹配")
                 self.ranking.setText(f"{engine} · {status} · 前三候选（相似度不是概率）")
             else:
                 self.ranking.setText("暂无候选。可手动输入姓名，或在标定后重新匹配。")
@@ -319,6 +341,15 @@ class SpeakerDialog(QDialog):
         elif suggestion:
             self.name.setText(suggestion)
         self.message.setText(msg)
+
+    def install_model(self) -> None:
+        def install():
+            voice_index.install_model()
+            lookup = speakers.index()
+            if lookup.encoder.version == voice_index.FALLBACK:
+                raise ValueError(lookup.encoder.warning)
+            return f"已安装 ERes2NetV2，已为 {len(lookup.vectors)} 位讲话人建立索引。可重新匹配已有会话。", None
+        self.start_task("正在检查下载目录、安装模型并重建索引…", install)
 
     def rematch(self, history: bool) -> None:
         if history and QMessageBox.question(self, "本地重新匹配",
@@ -409,7 +440,9 @@ class SpeakerDialog(QDialog):
         self.name.setCompleter(completer)
         active = sum(p["enabled"] for p in self.data.values())
         total, first, top3 = voice_index.stats()
-        engine = "WeSpeaker" if voice_index.model_path().exists() else "离线特征（仅推荐）"
+        installed = voice_index.model_path().is_file()
+        self.install_btn.setVisible(not installed or "加载失败" in self.state.get("index_warning", ""))
+        engine = "ERes2NetV2" if installed else "离线特征（仅推荐）"
         self.summary.setText(f"{engine}  ·  启用 {active} / 共 {len(self.keys)} 人  ·  已反馈 {total} 次，"
                              f"首选命中 {first} 次，前三命中 {top3} 次")
         self.profiles.setCurrentRow(0)

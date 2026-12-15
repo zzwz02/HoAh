@@ -19,6 +19,7 @@ from .config import SOURCES, result_dir
 from .controller import Controller
 from .image_dialog import ImageDialog
 from .playback import PlaybackBar
+from .review_bar import ReviewBar
 from .speaker_dialog import SegmentDialog, SpeakerDialog
 from .recorder import read_meta
 from . import polisher
@@ -205,6 +206,9 @@ class MainWindow(QMainWindow):
         self.text.timeline_changed.connect(self.update_correction_button)
         self.playback.layout().addWidget(self.correct_btn)
         rlay.addWidget(self.playback)
+        self.review_bar = ReviewBar(self.text, self.playback)
+        self.review_bar.correct.connect(self.correct_speaker)
+        rlay.addWidget(self.review_bar)
         self._copy_reset = QTimer(self)
         self._copy_reset.setSingleShot(True)
         self._copy_reset.timeout.connect(lambda: self.copy_btn.setText("复制"))
@@ -499,8 +503,12 @@ class MainWindow(QMainWindow):
             self.show_error(f"无法打开讲话人库：{exc}")
 
     def update_correction_button(self) -> None:
-        self.correct_btn.setVisible(self.c.settings.transcription_model == config.ASTRA_MODEL
-                                    and any(c.segment for c in self.text.timeline.rows))
+        session = self.selected_session()
+        available = (session is not None and self.c.settings.transcription_model == config.ASTRA_MODEL
+                     and not (self.c.is_busy and self.c.worker_session == session)
+                     and any(c.segment for c in self.text.timeline.rows))
+        self.correct_btn.setVisible(available)
+        self.review_bar.load(result_dir(session, config.ASTRA_MODEL) if available else None)
 
     def correct_speaker(self, segments: list[str]) -> None:
         session = self.selected_session()
