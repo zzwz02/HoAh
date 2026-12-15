@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 from . import audio, config
 from .recorder import read_meta
+from .theme import icon
 from .widgets import clock
 
 RATE = audio.SAMPLE_RATE
@@ -104,11 +105,15 @@ class PlaybackBar(QWidget):
         self._run = None
         self._resume = False
         self._probe = None
+        self._disposed = threading.Event()
+        self.destroyed.connect(self._disposed.set)
         self._output_lock = threading.Lock()
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 2, 0, 2)
         layout.setSpacing(10)
-        self.play = QPushButton("播放")
+        self.play_icon = icon("play", "white")
+        self.pause_icon = icon("pause", "white")
+        self.play = QPushButton(self.play_icon, "播放")
         self.play.setObjectName("primary")
         self.play.clicked.connect(self.toggle)
         self.slider = SeekSlider(Qt.Horizontal)
@@ -120,8 +125,8 @@ class PlaybackBar(QWidget):
         self.slider.setToolTip("点击或拖动定位，左右方向键微调 1 秒")
         self.slider.setStyleSheet("""
             QSlider::groove:horizontal { background: #dfe8eb; border-radius: 3px; height: 6px; }
-            QSlider::sub-page:horizontal { background: #1fa9b5; border-radius: 3px; }
-            QSlider::handle:horizontal { background: #13808a; width: 14px; margin: -4px 0; border-radius: 7px; }
+            QSlider::sub-page:horizontal { background: #11998f; border-radius: 3px; }
+            QSlider::handle:horizontal { background: #087e78; width: 14px; margin: -4px 0; border-radius: 7px; }
         """)
         self.slider.sliderPressed.connect(self._begin_drag)
         self.slider.sliderReleased.connect(self._end_drag)
@@ -159,25 +164,31 @@ class PlaybackBar(QWidget):
         self.track.clear()
         if len(paths) == 2:
             self.track.addItem("双轨混音", "both")
+        meta = read_meta(session) if paths else {}
         for name in paths:
-            self.track.addItem(config.TRACK_LABELS[name], name)
+            self.track.addItem("导入录音" if meta.get("imported_file") else config.TRACK_LABELS[name], name)
         self.track.blockSignals(False)
         self.track.setEnabled(len(paths) > 1)
-        self.slider.setMaximum(round((read_meta(session).get("duration_sec") or 0) * 1000) if paths else 0)
+        self.slider.setMaximum(round((meta.get("duration_sec") or 0) * 1000))
         self._show_position(0)
         if not paths:
+            return
+
+        # Imports already store the measured duration of the converted MP3.
+        if meta.get("imported_file") and len(paths) == 1 and self.slider.maximum():
+            self.lengths = {self.track.currentData(): self.slider.maximum()}
             return
 
         def probe():
             lengths = {}
             for name, path in paths.items():
-                if token is not self._probe:
+                if token is not self._probe or self._disposed.is_set():
                     return
                 try:
                     lengths[name] = round(audio.duration(path) * 1000)
                 except (OSError, audio.AudioError):
                     pass
-            if token is self._probe:
+            if token is self._probe and not self._disposed.is_set():
                 self._durations.emit(token, lengths)
 
         threading.Thread(target=probe, daemon=True).start()
@@ -248,6 +259,7 @@ class PlaybackBar(QWidget):
         if self._run is not None:
             self._run.set()
             self._run = None
+        self.play.setIcon(self.play_icon)
         self.play.setText("播放")
 
     def toggle(self):
@@ -259,6 +271,7 @@ class PlaybackBar(QWidget):
         if self.position >= self.slider.maximum():
             self._show_position(0)
         self.sync(force=True)
+        self.play.setIcon(self.pause_icon)
         self.play.setText("暂停")
         self._run = stop = threading.Event()
         track = self.track.currentData()

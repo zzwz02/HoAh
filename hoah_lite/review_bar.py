@@ -6,11 +6,12 @@ import threading
 
 from PySide6.QtCore import Signal, Qt
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton,
-    QSizePolicy, QVBoxLayout, QWidget,
+    QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton,
+    QSizePolicy, QVBoxLayout,
 )
 
 from . import speakers, transcriber, voice_index
+from .theme import TEAL, icon
 from .widgets import clock
 
 
@@ -65,7 +66,7 @@ class _ReviewTask(QDialog):
         self.accept()
 
 
-class ReviewBar(QWidget):
+class ReviewBar(QFrame):
     correct = Signal(object)
 
     def __init__(self, view, playback):
@@ -73,22 +74,30 @@ class ReviewBar(QWidget):
         self.view = view
         self.playback = playback
         self.output = None
-        self.start = QPushButton("逐段声纹复核")
+        self.setObjectName("review")
+        self.start = QPushButton(icon("wave", TEAL), "逐段声纹复核")
+        self.start.setObjectName("quiet")
+        self.start.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.start.clicked.connect(self.run_review)
         self.start.setToolTip("在本机逐段比对已启用的声纹，不上传录音，不自动改名")
         self.status = QLabel()
         self.status.setObjectName("muted")
         self.status.setTextFormat(Qt.PlainText)
+        self.status.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         self.list = QComboBox()
         self.list.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.list.setMinimumWidth(105)
+        self.list.setAccessibleName("待确认的语段")
+        self.list.currentTextChanged.connect(self.list.setToolTip)
         self.list.activated.connect(self.locate)
         self.listen = QPushButton("回听")
         self.listen.clicked.connect(self.listen_current)
         self.resolve = QPushButton("处理…")
+        self.resolve.setObjectName("primary")
         self.resolve.clicked.connect(lambda: self.correct.emit([self.list.currentData()]))
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(4, 4, 8, 4)
+        layout.setSpacing(8)
         for widget in (self.start, self.status, self.list, self.listen, self.resolve):
             layout.addWidget(widget, int(widget is self.list))
         self.hide()
@@ -108,19 +117,23 @@ class ReviewBar(QWidget):
             if item:
                 best = item["suggestion"]
                 current = item["current"] or item["label"]
-                line = (f"{clock(cue.start/1000)}  ·  {cue.segment}  {current} → "
-                        f"{best['name']}  {best['score']:.3f}")
+                line = (f"{current} → {best['name']}   {clock(cue.start/1000)}"
+                        f"   ({cue.segment})   {best['score']:.3f}")
                 self.list.addItem(line, cue.segment)
         n = self.list.count()
         self.list.setCurrentIndex(min(max(0, previous), n-1))
+        self.layout().setStretch(1, int(n == 0))
         for widget in (self.list, self.listen, self.resolve):
             widget.setVisible(n > 0)
         checked = review.get("checked", 0)
         skipped = "，".join(f"{k} {v}" for k, v in review.get("skipped", {}).items())
-        self.status.setToolTip("红色为归属冲突，黄色为未匹配姓名的候选。分数为相似度。"
+        self.status.setToolTip((f"已核对 {checked} 段。\n" if review else "")
+                               + "红色为归属冲突，黄色为未匹配姓名的候选。分数为相似度。"
                                + (f"\n已跳过 {skipped}" if skipped else ""))
-        if review:
-            text = f"已核对 {checked} 段 · 待确认 {n} 段"
+        if n:
+            text = f"待确认 {n} 段"
+        elif review:
+            text = f"已核对 {checked} 段 · 无待确认语段"
         elif not voice_index.model_path().is_file():
             text = "请在“讲话人 → 讲话人库”安装 ERes2NetV2"
         else:

@@ -59,6 +59,8 @@ class FloatingWindow(QWidget):
         if c.is_recording:
             return "录音中", RECORD.name()
         if c.is_busy:
+            if c.mode == "import":
+                return "导入中…", ACCENT.name()
             if c.mode == "prepare":
                 return "处理中…", ACCENT.name()
             verb = "润色" if c.phase == "polish" else "转写"

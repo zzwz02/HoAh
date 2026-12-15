@@ -2,51 +2,105 @@
 
 from __future__ import annotations
 
+import re
+from collections import deque
+
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap, QTextCursor, QTextFormat
-from PySide6.QtWidgets import QAbstractButton, QPlainTextEdit, QTextEdit, QWidget
+from PySide6.QtGui import QFont, QSyntaxHighlighter, QTextCharFormat
+from PySide6.QtWidgets import QAbstractButton, QPlainTextEdit, QStyle, QStyledItemDelegate, QTextEdit, QWidget
 
 from . import clipboard
+from .theme import MENU_QSS, MUTED, TEAL, TEXT
 from .timeline import Timeline
 
-ACCENT = QColor("#1fa9b5")
-RECORD = QColor("#e5534b")
-TEXT = "#1f2629"
-MUTED = "#6b7a80"
-ERROR = "#d0392f"
-SUCCESS = "#1e8449"
+ACCENT = QColor(TEAL)
+RECORD = QColor("#f35858")
+ERROR = "#c23932"
+SUCCESS = "#087654"
 
-MENU_QSS = f"""
-QMenu {{ background: #ffffff; color: {TEXT}; border: 1px solid #d5dde0; border-radius: 6px; padding: 4px;
-    font-family: "Microsoft YaHei UI"; font-size: 9.5pt; }}
-QMenu::item {{ background: transparent; padding: 6px 22px 6px 26px; border-radius: 4px; }}
-QMenu::item:selected {{ background: #e3f5f7; color: {TEXT}; }}
-QMenu::item:disabled {{ color: #a9b4b8; }}
-QMenu::separator {{ height: 1px; background: #e6ebed; margin: 4px 8px; }}
-QMenu::indicator {{ width: 14px; height: 14px; left: 6px; }}
-"""
 
-MAIN_QSS = f"""
-QWidget {{ background: #ffffff; color: {TEXT}; font-family: "Microsoft YaHei UI"; font-size: 10pt; }}
-QGroupBox {{ border: 1px solid #dfe5e8; border-radius: 8px; margin-top: 14px; padding: 10px; }}
-QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 4px; color: {MUTED}; }}
-QPushButton {{ background: #f3f6f7; border: 1px solid #d5dde0; border-radius: 6px; padding: 6px 14px; }}
-QPushButton:hover {{ background: #e8eef0; }}
-QPushButton:disabled {{ color: #a9b4b8; }}
-QPushButton#primary {{ background: {ACCENT.name()}; border-color: #1a96a1; color: #ffffff; }}
-QPushButton#primary:hover {{ background: #1a96a1; }}
-QPushButton#primary:disabled {{ background: #9fd6db; border-color: #9fd6db; color: #ffffff; }}
-QLineEdit, QPlainTextEdit, QTextEdit, QListWidget, QComboBox {{
-    background: #ffffff; border: 1px solid #d5dde0; border-radius: 6px; padding: 4px;
-    selection-background-color: #bfe8ec; selection-color: {TEXT}; }}
-QListWidget::item {{ padding: 6px 4px; }}
-QListWidget::item:selected {{ background: #e3f5f7; color: {TEXT}; }}
-QProgressBar {{ background: #eef2f3; border: 1px solid #dfe5e8; border-radius: 5px; height: 10px; text-align: center; }}
-QProgressBar::chunk {{ background: {ACCENT.name()}; border-radius: 4px; }}
-QLabel#muted {{ color: {MUTED}; }}
-QLabel#errorBanner {{ background: #fdecea; color: #a52a22; border: 1px solid #f5c2bd; border-radius: 6px; padding: 8px 10px; }}
-QSplitter::handle {{ background: #ffffff; }}
-""" + MENU_QSS
+class SessionDelegate(QStyledItemDelegate):
+    """Keep recording time visible under a custom title."""
+
+    def sizeHint(self, option, index):
+        lines = 3 if index.data(Qt.UserRole)[0] else 2
+        return QSize(195, max(20, option.fontMetrics.height()) * lines + 26)
+
+    def paint(self, painter, option, index):
+        title, stamp, duration, status, label = index.data(Qt.UserRole)
+        selected = option.state & QStyle.State_Selected
+        hovered = option.state & QStyle.State_MouseOver
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = option.rect.adjusted(1, 2, -1, -2)
+        painter.setPen(Qt.NoPen)
+        if selected or hovered:
+            painter.setBrush(QColor("#e0f4f1" if selected else "#f2f6fa"))
+            painter.drawRoundedRect(rect, 8, 8)
+        if selected:
+            painter.setBrush(ACCENT)
+            painter.drawRoundedRect(rect.left(), rect.center().y() - 13, 3, 26, 1.5, 1.5)
+        row = rect.adjusted(13, 6, -12, -6)
+        row.setHeight(row.height() // (3 if title else 2))
+        font = QFont(option.font)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#076a65" if selected else TEXT))
+        painter.drawText(row, Qt.AlignVCenter, painter.fontMetrics().elidedText(title or stamp, Qt.ElideRight, row.width()))
+        row.translate(0, row.height())
+        color = {"recording": ERROR, "error": ERROR, "transcribed": TEAL, "recorded": MUTED}.get(status, "#4263bc")
+        font.setBold(False)
+        font.setPointSizeF(9)
+        painter.setFont(font)
+        painter.setPen(QColor(MUTED))
+        if title:
+            painter.drawText(row, Qt.AlignVCenter, painter.fontMetrics().elidedText(stamp, Qt.ElideRight, row.width()))
+            row.translate(0, row.height())
+        painter.drawText(row, Qt.AlignRight | Qt.AlignVCenter, duration)
+        width = row.width() - painter.fontMetrics().horizontalAdvance(duration) - 17
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(row.left(), row.center().y() - 2, 6, 6)
+        painter.setPen(QColor(color))
+        painter.drawText(row.adjusted(11, 0, 0, 0), Qt.AlignVCenter,
+                         painter.fontMetrics().elidedText(label, Qt.ElideRight, width))
+        painter.restore()
+
+
+class TranscriptColors(QSyntaxHighlighter):
+    """Style document blocks without changing selection, copy or timestamp offsets."""
+    header = re.compile(
+        r"^(\[\d+:\d\d:\d\d[^\]]*\])\s*"
+        r"(?:([SC](\d{1,8})|SOUND|UNKNOWN)(?:【[^】]*】)?(?= \(\d+\) · ))?"
+    )
+    palette = ("#097971", "#445dbc", "#924aaa", "#99591b", "#126f9c", "#b14065")
+
+    @staticmethod
+    def style(color, size, bold=False):
+        fmt = QTextCharFormat()
+        fmt.setForeground(QColor(color))
+        fmt.setFontPointSize(size)
+        if bold:
+            fmt.setFontWeight(QFont.Bold)
+        return fmt
+
+    def highlightBlock(self, text):
+        if not text:
+            return
+        if text.startswith("#"):
+            self.setFormat(0, len(text), self.style("#19334d", 12, True))
+        elif text.startswith(">"):
+            self.setFormat(0, len(text), self.style(MUTED, 9.5))
+        elif match := self.header.match(text):
+            self.setFormat(0, len(match[1]), self.style(MUTED, 9.5))
+            if match[2]:
+                self.setFormat(match.end(), len(text) - match.end(), self.style(MUTED, 9))
+                color = self.palette[(int(match[3]) - 1) % len(self.palette)] if match[3] else MUTED
+                self.setFormat(match.start(2), match.end() - match.start(2), self.style(color, 10, True))
+        elif "〔备注" in text:
+            offset = text.index("〔备注")
+            self.setFormat(offset, len(text) - offset, self.style("#8a6428", 9.5))
 
 
 class RecordButton(QAbstractButton):
@@ -58,10 +112,12 @@ class RecordButton(QAbstractButton):
         self.recording = False
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(diameter, diameter)
+        self.set_recording(False)
 
     def set_recording(self, recording: bool) -> None:
         self.recording = recording
         self.setToolTip("停止录音" if recording else "开始录音")
+        self.setAccessibleName(self.toolTip())
         self.update()
 
     def sizeHint(self) -> QSize:
@@ -70,7 +126,8 @@ class RecordButton(QAbstractButton):
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        color = RECORD if self.recording else ACCENT
+        idle = QColor("#3fdfc6") if self.diameter >= 40 else ACCENT
+        color = RECORD if self.recording else idle
         if not self.isEnabled():
             color = QColor(color.red(), color.green(), color.blue(), 110)
         ring = QColor(color)
@@ -94,24 +151,29 @@ class LevelMeter(QWidget):
         self.level = 0.0
         self.recording = False
         self.setFixedHeight(height)
+        self.history = deque(maxlen=512)
 
     def set_level(self, level: float, recording: bool) -> None:
         self.level = max(0.0, min(1.0, level))
         self.recording = recording
+        if recording:
+            self.history.append(self.level)
+        else:
+            self.history.clear()
         self.update()
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        r = self.rect()
-        radius = r.height() / 2
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 22))
-        p.drawRoundedRect(r, radius, radius)
-        if self.level > 0:
-            w = max(r.height(), int(r.width() * min(1.0, self.level * 1.4)))
-            p.setBrush(RECORD if self.recording else ACCENT)
-            p.drawRoundedRect(QRectF(0, 0, w, r.height()), radius, radius)
+        count = self.width() // 5
+        values = list(self.history)
+        for i in range(count):
+            index = len(values) - count + i
+            level = values[index] if index >= 0 else 0
+            h = 3 + min(1.0, level ** .55) * (self.height() - 3)
+            p.setBrush(QColor("#58dfce" if level > 0 else "#53808d"))
+            p.drawRoundedRect(QRectF(i * 5, (self.height() - h) / 2, 2.6, h), 1.3, 1.3)
 
 
 class TranscriptView(QPlainTextEdit):
@@ -125,6 +187,8 @@ class TranscriptView(QPlainTextEdit):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setReadOnly(True)
+        self.setObjectName("transcript")
+        self.highlighter = TranscriptColors(self.document())
         self.timeline = Timeline("")
         self._active = []
         self._target = None
@@ -165,10 +229,8 @@ class TranscriptView(QPlainTextEdit):
                 section.cursor = QTextCursor(self.document().findBlockByNumber(row))
                 if cue.track:
                     section.cursor.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 10)
-                else:
-                    section.cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
-                section.format.setBackground(QColor("#d7f3f5"))
-                section.format.setProperty(QTextFormat.FullWidthSelection, True)
+                section.format.setBackground(QColor("#d8f6ee"))
+                section.format.setProperty(QTextFormat.FullWidthSelection, not cue.track)
                 selections.append(section)
         self._play_marks = selections
         self.setExtraSelections(self._play_marks + self._review_marks)

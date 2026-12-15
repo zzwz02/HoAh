@@ -96,6 +96,9 @@ class HoAhApp:
             answer = QMessageBox.question(None, "正在处理图片", "退出会丢失当前图片请求的结果。确定退出吗？")
             if answer != QMessageBox.Yes:
                 return
+        if c.is_busy and c.mode == "import":
+            QMessageBox.information(self.main, "正在导入录音", "请等导入完成后再退出。")
+            return
         if c.is_recording:
             answer = QMessageBox.question(None, "正在录音", "正在录音，退出会停止录音并保存已录内容。确定退出吗？")
             if answer != QMessageBox.Yes:

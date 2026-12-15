@@ -204,6 +204,38 @@ class Recorder:
 
 # --- session metadata & crash repair ----------------------------------------
 
+def read_title(session_dir: Path) -> str:
+    """Keep the title independent of concurrent updates to session.json."""
+    try:
+        return (session_dir / "title.txt").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def save_generated_title(session_dir: Path, title: str) -> None:
+    """Never replace a title edited while the transcription worker was running."""
+    try:
+        with (session_dir / "title.txt").open("x", encoding="utf-8") as f:
+            f.write(title)
+    except OSError:
+        # A title is optional. Keep the completed transcript usable even on a write failure.
+        pass
+
+
+def write_title(session_dir: Path, title: str) -> None:
+    path = session_dir / "title.txt"
+    title = title.strip()
+    if not title:
+        path.unlink(missing_ok=True)
+        return
+    tmp = path.with_suffix(".tmp")
+    try:
+        tmp.write_text(title, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def read_meta(session_dir: Path) -> dict:
     try:
         return json.loads((session_dir / "session.json").read_text(encoding="utf-8"))

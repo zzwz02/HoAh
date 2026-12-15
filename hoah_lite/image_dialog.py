@@ -8,11 +8,12 @@ from pathlib import Path
 from PySide6.QtCore import QIODevice, QSaveFile, Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from . import config, imaging
+from .theme import icon
 
 
 class ImagePreview(QLabel):
@@ -23,7 +24,7 @@ class ImagePreview(QLabel):
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.setMinimumSize(260, 260)
         self.setContentsMargins(12, 12, 12, 12)
-        self.setStyleSheet("background: #f3f6f7; border: 1px solid #dfe5e8; border-radius: 8px;")
+        self.setStyleSheet("background: white; color: #61748a; border: 1px solid #dfe6ee; border-radius: 12px;")
 
     def show_image(self, content: bytes) -> bool:
         self.original.loadFromData(content)
@@ -57,8 +58,12 @@ class ImageDialog(QDialog):
         body.setSpacing(14)
         layout.addLayout(body, 1)
 
-        self.inputs = QWidget()
+        self.inputs = QFrame()
+        self.inputs.setObjectName("panel")
         form = QFormLayout(self.inputs)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        form.setFormAlignment(Qt.AlignTop)
+        form.setVerticalSpacing(10)
         self.mode = QComboBox()
         self.mode.addItems(("生成图片", "编辑图片"))
         form.addRow("操作", self.mode)
@@ -100,6 +105,7 @@ class ImageDialog(QDialog):
         form.addRow("背景", self.background)
 
         model = QLabel(imaging.MODEL)
+        model.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         model.setObjectName("muted")
         form.addRow("模型", model)
         body.addWidget(self.inputs, 2)
@@ -122,6 +128,7 @@ class ImageDialog(QDialog):
         self.save_btn.clicked.connect(self.save_image)
         actions.addWidget(self.save_btn)
         self.run_btn = QPushButton()
+        self.run_btn.setIcon(icon("spark", "white"))
         self.run_btn.setAutoDefault(False)
         self.run_btn.setObjectName("primary")
         self.run_btn.clicked.connect(self.start)

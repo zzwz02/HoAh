@@ -9,6 +9,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import astra, config, transcriber
 from .config import Settings
+from .importer import import_recording
 from .recorder import Recorder, RecordingError, read_meta, write_meta
 from .transcriber import reset_state
 
@@ -17,7 +18,7 @@ class Controller(QObject):
     recording_changed = Signal(bool)
     tick = Signal(float, float)  # elapsed seconds, level 0..1
     source_changed = Signal(str)
-    # {"type": clear|rejected|start|stage|progress|delta|polished_delta|prepared|done|error, ...}
+    # {"type": clear|rejected|start|stage|progress|delta|polished_delta|prepared|imported|done|error, ...}
     # stage/progress events carry "phase": "transcribe" | "polish"
     transcribe_event = Signal(object)  # plain Python dict; object avoids QVariantMap conversion
     sessions_changed = Signal(object)  # session Path to select, or None
@@ -123,6 +124,34 @@ class Controller(QObject):
         self.tick.emit(recorder.elapsed, recorder.level())
         if recorder.errors and all(not t.is_alive() for t in recorder._threads):
             self.stop_recording()
+
+    def import_recordings(self, paths: list[Path]) -> None:
+        if not paths:
+            return
+        if self.is_busy:
+            self.transcribe_event.emit({"type": "rejected", "text": "请等当前任务完成后再导入录音。"})
+            return
+        self.mode = "import"
+        emit = self.transcribe_event.emit
+
+        def work():
+            imported, errors = [], []
+            for i, path in enumerate(paths, 1):
+                emit({"type": "stage", "text": f"正在导入 {i}/{len(paths)} · {path.name}"})
+                try:
+                    imported.append(import_recording(path))
+                except Exception as exc:
+                    errors.append(f"{path.name}  {exc}")
+            text = f"已导入 {len(imported)} 条录音。" if imported else "导入失败。"
+            if errors and imported:
+                text += f"另有 {len(errors)} 个文件导入失败。"
+            emit({"type": "imported", "session": imported[-1] if imported else None,
+                  "text": text, "errors": errors})
+
+        self.worker = threading.Thread(target=work, name="import", daemon=True)
+        emit({"type": "clear"})
+        emit({"type": "start", "session": None, "mode": self.mode})
+        self.worker.start()
 
     # --- transcription -------------------------------------------------------------
 
@@ -231,6 +260,9 @@ class Controller(QObject):
             self.progress_pct = 100.0
         elif kind == "prepared":
             self.progress_text, self.progress_pct = "录音已处理，待转写", 0.0
+        elif kind == "imported":
+            self.progress_text = event["text"]
+            self.last_error = "\n".join(event["errors"][:3])
         elif kind in ("error", "rejected"):
             self.last_error = event["text"]
             if kind == "error":
@@ -238,7 +270,7 @@ class Controller(QObject):
                     self.progress_text = "合并/切分失败"
                 else:
                     self.progress_text = "润色失败" if self.phase == "polish" else "转写失败"
-        if kind in ("done", "prepared", "error"):
+        if kind in ("done", "prepared", "imported", "error"):
             self.worker_session = None
             self.sessions_changed.emit(event["session"])
             # the worker thread emits its final event just before exiting; start queued work once it has

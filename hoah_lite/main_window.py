@@ -5,26 +5,31 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+from datetime import datetime
+from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
-    QButtonGroup, QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSplitter, QVBoxLayout, QWidget,
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+    QInputDialog, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from . import astra, config
 from .config import SOURCES, result_dir
 from .controller import Controller
 from .image_dialog import ImageDialog
+from .importer import EXTENSIONS, FILE_FILTER
 from .playback import PlaybackBar
 from .review_bar import ReviewBar
 from .speaker_dialog import SegmentDialog, SpeakerDialog
-from .recorder import read_meta
+from .recorder import read_meta, read_title, write_title
 from . import polisher
 from .transcriber import POLISHED_MD, TranscribeError, check_api_key
-from .widgets import MAIN_QSS, LevelMeter, RecordButton, TranscriptView, app_icon, clock
+from .theme import MAIN_QSS, TEAL, icon
+from .widgets import LevelMeter, RecordButton, SessionDelegate, TranscriptView, app_icon, clock
 
 TRANSCRIPT_LABELS = {**config.TRACK_LABELS, astra.TIMELINE: "说话人逐字稿"}
 STATUS_LABELS = {
@@ -36,13 +41,100 @@ STATUS_LABELS = {
     "transcribed": "已转写",
     "error": "失败，可继续",
 }
+COPY_HINT = "复制当前显示的全部文字。只复制一部分时，选中文字后按 Ctrl+C。"
 VIEWS = {"raw": "原始转写", "polished": "润色稿"}
-SEGMENT_QSS = """
-QPushButton#segLeft, QPushButton#segRight { padding: 6px 14px; background: #ffffff; }
-QPushButton#segLeft { border-top-right-radius: 0; border-bottom-right-radius: 0; margin-right: -7px; }
-QPushButton#segRight { border-top-left-radius: 0; border-bottom-left-radius: 0; }
-QPushButton#segLeft:checked, QPushButton#segRight:checked { background: #e3f5f7; border-color: #1fa9b5; color: #13808a; }
-"""
+
+
+def _label(text, name):
+    label = QLabel(text)
+    label.setObjectName(name)
+    return label
+
+
+def _button(name, text, role="quiet", color="#425a70"):
+    button = QPushButton(icon(name, color), text)
+    button.setObjectName(role)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setIconSize(QSize(17, 17))
+    return button
+
+
+def _rule():
+    line = QFrame()
+    line.setObjectName("rule")
+    line.setFixedHeight(1)
+    return line
+
+
+class RedoDialog(QDialog):
+    """Confirm the scope of a restart without changing the selected session."""
+
+    def __init__(self, parent, title, stamp, duration, model, *, imported=False):
+        super().__init__(parent)
+        self.setObjectName("redoDialog")
+        self.setWindowTitle("全部重新转写")
+        self.setMinimumWidth(424)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 21, 24, 20)
+        layout.setSpacing(17)
+
+        heading = QHBoxLayout()
+        heading.setSpacing(11)
+        badge = _label("", "redoBadge")
+        badge.setFixedSize(36, 36)
+        badge.setAlignment(Qt.AlignCenter)
+        badge.setPixmap(icon("refresh", "#bc403c").pixmap(QSize(21, 21), self.devicePixelRatioF()))
+        heading.addWidget(badge)
+        heading.addWidget(_label("重新转写整条录音？", "redoHeading"), 1)
+        layout.addLayout(heading)
+
+        details = QFrame()
+        details.setObjectName("redoDetails")
+        info = QFormLayout(details)
+        info.setContentsMargins(14, 11, 14, 11)
+        info.setHorizontalSpacing(16)
+        info.setVerticalSpacing(8)
+        if title:
+            name = _label("", "title")
+            name.setTextFormat(Qt.PlainText)
+            name.ensurePolished()
+            name.setText(name.fontMetrics().elidedText(title, Qt.ElideRight, 254))
+            name.setToolTip(f"<qt>{escape(title)}</qt>")
+            info.addRow(_label("录音标题", "muted"), name)
+        time = "   ·   ".join(filter(None, (stamp, duration)))
+        info.addRow(_label("导入时间" if imported else "录音时间", "muted"), QLabel(time))
+        info.addRow(_label("转写模型", "muted"), QLabel(config.TRANSCRIPTION_MODELS[model]))
+        layout.addWidget(details)
+
+        changes = QFormLayout()
+        changes.setLabelAlignment(Qt.AlignLeft | Qt.AlignTop)
+        changes.setHorizontalSpacing(16)
+        changes.setVerticalSpacing(10)
+        lost = "原始转写、润色稿和处理进度"
+        if model == config.ASTRA_MODEL:
+            lost += "\n本场讲话人标定和逐段修正"
+        changes.addRow(_label("将清除", "redoLost"), QLabel(lost))
+        changes.addRow(_label("将保留", "redoKept"), QLabel("录音、标题、讲话人库和另一模型的结果"))
+        layout.addLayout(changes)
+        layout.addWidget(_rule())
+
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        actions.addWidget(_label("此操作无法撤销", "muted"))
+        actions.addStretch()
+        cancel = QPushButton("取消")
+        cancel.setMinimumWidth(78)
+        cancel.setDefault(True)
+        cancel.clicked.connect(self.reject)
+        confirm = QPushButton("确认重新转写")
+        confirm.setObjectName("redoConfirm")
+        confirm.setAutoDefault(False)
+        confirm.clicked.connect(self.accept)
+        for button in (cancel, confirm):
+            button.setCursor(Qt.PointingHandCursor)
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        cancel.setFocus()
 
 
 class MainWindow(QMainWindow):
@@ -55,8 +147,9 @@ class MainWindow(QMainWindow):
         self.quitting = False
         self.setWindowTitle("HoAh-lite")
         self.setWindowIcon(app_icon())
-        self.resize(1040, 700)
-        self.setStyleSheet(MAIN_QSS + SEGMENT_QSS)  # scoped to this window and its dialogs, not the floating bar
+        available = self.screen().availableGeometry()
+        self.resize(min(1120, available.width() - 32), min(752, available.height() - 56))
+        self.setStyleSheet(MAIN_QSS)  # scoped to this window and its dialogs, not the floating bar
         self.image_dialog = ImageDialog(self)
         self._build()
         self._wire()
@@ -67,118 +160,166 @@ class MainWindow(QMainWindow):
 
     def _build(self) -> None:
         root = QWidget()
+        root.setObjectName("workspace")
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
+        layout.setContentsMargins(18, 12, 18, 16)
+        layout.setSpacing(14)
 
         top = QHBoxLayout()
-        info = QVBoxLayout()
-        info.setSpacing(3)
+        top.setSpacing(8)
+        logo = _label("", "logo")
+        logo.setFixedSize(34, 34)
+        logo.setAlignment(Qt.AlignCenter)
+        logo.setPixmap(icon("wave", "white").pixmap(QSize(24, 24), self.devicePixelRatioF()))
+        top.addWidget(logo)
+        top.addWidget(_label("HoAh-lite", "brand"))
+        top.addSpacing(9)
         self.key_label = QLabel()
-        info.addWidget(self.key_label)
-        sessions = config.sessions_dir()
-        details = QLabel(
-            f"润色模型：<b>{polisher.MODEL}</b>　·　录音保存在："
-            f'<a href="{QUrl.fromLocalFile(str(sessions)).toString()}" style="color:#1a8f99;">{sessions}</a>'
-        )
-        details.setObjectName("muted")
-        details.setTextFormat(Qt.RichText)
-        details.setTextInteractionFlags(Qt.TextBrowserInteraction)
-        details.setOpenExternalLinks(True)
-        details.setToolTip("点击打开录音文件夹")
-        info.addWidget(details)
-        top.addLayout(info)
+        top.addWidget(self.key_label)
         top.addStretch()
-        self.speakers_btn = QPushButton("讲话人…")
+        self.setAcceptDrops(True)
+        self._import_dialog: QFileDialog | None = None
+        self._import_dir = Path.home() / "Downloads"
+        self.import_btn = _button("import", "导入录音", "secondary", TEAL)
+        self.import_btn.setShortcut(QKeySequence.Open)
+        self.import_btn.setToolTip("选择本地音频或视频（Ctrl+O），也可以直接拖入窗口。每个文件单独导入。")
+        self.import_btn.clicked.connect(self.choose_recordings)
+        top.addWidget(self.import_btn)
+        directory = _button("folder", "录音目录")
+        directory.setToolTip(str(config.sessions_dir()))
+        directory.clicked.connect(lambda: os.startfile(config.sessions_dir()))
+        top.addWidget(directory)
+        self.speakers_btn = _button("people", "讲话人")
         self.speakers_btn.setToolTip("试听 Astra 提取的片段，标定本场姓名，管理后续录音的参考样本")
         self.speakers_btn.clicked.connect(self.open_speakers)
         self.speakers_btn.setVisible(self.c.settings.transcription_model == config.ASTRA_MODEL)
         top.addWidget(self.speakers_btn)
-        image_btn = QPushButton("图片…")
+        image_btn = _button("photo", "图片")
         image_btn.clicked.connect(self.open_images)
         top.addWidget(image_btn)
-        settings_btn = QPushButton("设置…")
+        settings_btn = _button("settings", "设置")
         settings_btn.clicked.connect(self.open_settings)
         top.addWidget(settings_btn)
         layout.addLayout(top)
 
-        rec = QGroupBox("录音")
+        rec = QFrame()
+        rec.setObjectName("recorder")
         rl = QHBoxLayout(rec)
-        rl.setSpacing(12)
-        self.record_btn = RecordButton(46)
+        rl.setContentsMargins(20, 14, 20, 15)
+        rl.setSpacing(16)
+        self.record_btn = RecordButton(54)
         rl.addWidget(self.record_btn)
-        self.timer_label = QLabel("00:00:00")
-        self.timer_label.setStyleSheet("font-family: Consolas; font-size: 18pt;")
-        rl.addWidget(self.timer_label)
-        self.meter = LevelMeter(height=8)
-        self.meter.setMinimumWidth(160)
+        timer = QVBoxLayout()
+        timer.setSpacing(0)
+        self.record_status = _label("点击开始录音", "caption")
+        self.timer_label = _label("00:00:00", "timer")
+        timer.addWidget(self.record_status)
+        timer.addWidget(self.timer_label)
+        rl.addLayout(timer)
+        self.meter = LevelMeter(height=46)
+        self.meter.setMinimumWidth(50)
+        self.meter.setToolTip("录音时实时显示输入电平")
         rl.addWidget(self.meter, 1)
-        rl.addWidget(QLabel("音源"))
+        rl.addSpacing(8)
         self.source_box = QComboBox()
         for key, label in SOURCES.items():
             self.source_box.addItem(label, key)
         self.source_box.setCurrentIndex(list(SOURCES).index(self.c.settings.source))
-        rl.addWidget(self.source_box)
-        rl.addWidget(QLabel("转写模型"))
         self.model_box = QComboBox()
         for key, label in config.TRANSCRIPTION_MODELS.items():
             self.model_box.addItem(label, key)
         self.model_box.setCurrentIndex(self.model_box.findData(self.c.settings.transcription_model))
         self.model_box.setToolTip("传统转写按音轨输出。Astra 联合分析音轨，标注时间和说话人。\n"
                                   "两种模型分别保存进度和结果，切换不会发起请求。")
-        rl.addWidget(self.model_box)
+        for title, box in (("录音音源", self.source_box), ("转写模型", self.model_box)):
+            col = QVBoxLayout()
+            col.setSpacing(5)
+            caption = _label(title, "caption")
+            caption.setBuddy(box)
+            box.setAccessibleName(title)
+            col.addWidget(caption)
+            col.addWidget(box)
+            rl.addLayout(col)
         layout.addWidget(rec)
 
         splitter = QSplitter(Qt.Horizontal)
-        left = QWidget()
+        splitter.setHandleWidth(14)
+        splitter.setChildrenCollapsible(False)
+        left = QFrame()
+        left.setObjectName("panel")
+        left.setMinimumWidth(218)
         ll = QVBoxLayout(left)
-        ll.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("录音会话")
-        title.setObjectName("muted")
-        ll.addWidget(title)
+        ll.setContentsMargins(9, 12, 9, 10)
+        heading = QHBoxLayout()
+        heading.setContentsMargins(8, 0, 8, 0)
+        heading.addWidget(_label("录音会话", "title"))
+        self.count_label = _label("0", "count")
+        heading.addWidget(self.count_label)
+        heading.addStretch()
+        self.rename_btn = _button("edit", "改标题")
+        self.rename_btn.setShortcut(QKeySequence("F2"))
+        self.rename_btn.setToolTip("修改所选录音的标题（F2），也可以双击录音")
+        heading.addWidget(self.rename_btn)
+        ll.addLayout(heading)
         self.session_list = QListWidget()
+        self.session_list.setObjectName("sessions")
+        self.session_list.setAccessibleName("录音会话")
+        self.session_list.setMouseTracking(True)
+        self.session_list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.session_list.setItemDelegate(SessionDelegate(self.session_list))
+        self.session_list.setContextMenuPolicy(Qt.CustomContextMenu)
         ll.addWidget(self.session_list)
         splitter.addWidget(left)
 
-        right = QWidget()
+        right = QFrame()
+        right.setObjectName("panel")
         rlay = QVBoxLayout(right)
-        rlay.setContentsMargins(0, 0, 0, 0)
+        rlay.setContentsMargins(16, 13, 16, 13)
+        rlay.setSpacing(10)
         actions = QHBoxLayout()
-        self.transcribe_btn = QPushButton("转写 / 继续")
-        self.transcribe_btn.setObjectName("primary")
-        self.redo_btn = QPushButton("全部重新转写")
-        self.copy_btn = copy_btn = QPushButton("复制")
-        copy_btn.setToolTip("复制当前显示的全部文字（原始转写或润色稿）。\n只复制一部分：在文本框里选中后按 Ctrl+C，或右键“复制”。")
-        folder_btn = QPushButton("打开文件夹")
-        self.transcribe_btn.setToolTip(
-            "用选中的模型转写，不自动润色。中断后跳过该模型已完成的分段。")
-        self.polish_btn = QPushButton("润色 / 继续")
-        self.polish_btn.setObjectName("primary")
+        self.transcribe_btn = _button("wave", "转写 / 继续", "primary", "white")
+        self.redo_btn = _button("refresh", "全部重新转写", "danger", "#b53e3c")
+        self.redo_btn.setToolTip("确认后清除当前模型的转写进度和稿件，从头转写")
+        self.copy_btn = copy_btn = _button("copy", "复制")
+        copy_btn.setMinimumWidth(83)
+        folder_btn = _button("folder", "")
+        folder_btn.setToolTip("打开当前会话文件夹")
+        folder_btn.setAccessibleName("打开当前会话文件夹")
+        copy_btn.setToolTip(COPY_HINT)
+        self.transcribe_btn.setToolTip("用选中的模型转写。中断后跳过已完成的分段。")
+        self.polish_btn = _button("spark", "润色 / 继续", "secondary", TEAL)
         self.polish_btn.setToolTip(
             f"用 {polisher.MODEL} 对原始转写只做润色和分段（修正错字、标点、去口头禅，不总结、不改写）。\n"
             "之前中断或失败时，只补做未完成的块；已有润色稿时会询问是否重新润色。")
-        for b in (self.transcribe_btn, self.polish_btn, self.redo_btn, copy_btn, folder_btn):
-            actions.addWidget(b)
-        actions.addStretch()
-        # segmented toggle: 原始转写 | 润色稿
+        tabs = QFrame()
+        tabs.setObjectName("tabs")
+        toggle = QHBoxLayout(tabs)
+        toggle.setContentsMargins(3, 3, 3, 3)
+        toggle.setSpacing(2)
         self.view_buttons = {}
         self.view_group = QButtonGroup(self)
         self.view_group.setExclusive(True)
-        for i, (key, label) in enumerate(VIEWS.items()):
+        for key, label in VIEWS.items():
             b = QPushButton(label)
             b.setCheckable(True)
-            b.setObjectName("segLeft" if i == 0 else "segRight")
+            b.setCursor(Qt.PointingHandCursor)
             self.view_group.addButton(b)
             self.view_buttons[key] = b
+            toggle.addWidget(b)
+        actions.addWidget(tabs)
+        actions.addStretch()
+        for b in (folder_btn, copy_btn, self.redo_btn, self.polish_btn, self.transcribe_btn):
             actions.addWidget(b)
         actions.setSpacing(6)
         self.view_buttons["raw"].setChecked(True)
         copy_btn.clicked.connect(self.copy_text)
         folder_btn.clicked.connect(self.open_folder)
         rlay.addLayout(actions)
+        rlay.addWidget(_rule())
 
         self.error_banner = QLabel()
         self.error_banner.setObjectName("errorBanner")
+        self.error_banner.setTextFormat(Qt.PlainText)
         self.error_banner.setWordWrap(True)
         self.error_banner.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.error_banner.hide()
@@ -186,6 +327,8 @@ class MainWindow(QMainWindow):
 
         self.progress_label = QLabel("")
         self.progress_label.setObjectName("muted")
+        self.progress_label.setTextFormat(Qt.PlainText)
+        self.progress_label.setWordWrap(True)
         self.progress_label.hide()
         rlay.addWidget(self.progress_label)
         self.progress = QProgressBar()
@@ -195,30 +338,54 @@ class MainWindow(QMainWindow):
         rlay.addWidget(self.progress)
 
         self.text = TranscriptView()
-        self.text.setStyleSheet("font-size: 11pt; line-height: 150%;")
+        self.text.setAcceptDrops(False)
+        self.text.document().setDocumentMargin(6)
         self.text.copied.connect(self.show_copied)
         self.playback = PlaybackBar(self.text)
         self.playback.error.connect(self.show_error)
-        self.correct_btn = QPushButton("修正讲话人…")
+        self.correct_btn = _button("edit", "修正讲话人")
         self.correct_btn.setToolTip("点击一段话或选中多段后修正讲话人，也可在逐字稿中右键修正")
         self.correct_btn.clicked.connect(lambda: self.correct_speaker(self.text.selected_segments()))
         self.text.correct_speaker.connect(self.correct_speaker)
         self.text.timeline_changed.connect(self.update_correction_button)
         self.playback.layout().addWidget(self.correct_btn)
-        rlay.addWidget(self.playback)
         self.review_bar = ReviewBar(self.text, self.playback)
         self.review_bar.correct.connect(self.correct_speaker)
         rlay.addWidget(self.review_bar)
         self._copy_reset = QTimer(self)
         self._copy_reset.setSingleShot(True)
-        self._copy_reset.timeout.connect(lambda: self.copy_btn.setText("复制"))
+        self._copy_reset.timeout.connect(self.reset_copy)
         self._live_timer = QTimer(self)  # coalesce streamed updates: redraw at most ~4 times a second
         self._live_timer.setSingleShot(True)
         self._live_timer.setInterval(250)
         self._live_timer.timeout.connect(self.render_live)
-        rlay.addWidget(self.text, 1)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self.text)
+        placeholder = QWidget()
+        empty = QVBoxLayout(placeholder)
+        empty.setSpacing(10)
+        empty.setContentsMargins(24, 12, 24, 12)
+        empty.addStretch()
+        symbol = QLabel()
+        symbol.setPixmap(icon("wave", TEAL).pixmap(QSize(40, 40), self.devicePixelRatioF()))
+        empty.addWidget(symbol, 0, Qt.AlignCenter)
+        self.empty_title = _label("", "title")
+        empty.addWidget(self.empty_title, 0, Qt.AlignCenter)
+        self.empty_detail = _label("", "muted")
+        self.empty_detail.setAlignment(Qt.AlignCenter)
+        self.empty_detail.setTextFormat(Qt.PlainText)
+        self.empty_detail.setWordWrap(True)
+        self.empty_detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        empty.addWidget(self.empty_detail)
+        empty.addStretch()
+        self.pages.addWidget(placeholder)
+        rlay.addWidget(self.pages, 1)
+        self.player_rule = _rule()
+        rlay.addWidget(self.player_rule)
+        rlay.addWidget(self.playback)
         splitter.addWidget(right)
-        splitter.setSizes([300, 720])
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([255, 815])
         layout.addWidget(splitter, 1)
         self.setCentralWidget(root)
 
@@ -228,6 +395,9 @@ class MainWindow(QMainWindow):
         self.source_box.currentIndexChanged.connect(lambda _i: c.set_source(self.source_box.currentData()))
         self.model_box.currentIndexChanged.connect(self.change_model)
         self.session_list.currentRowChanged.connect(lambda _r: self.show_selected())
+        self.session_list.itemDoubleClicked.connect(lambda _item: self.rename_session())
+        self.session_list.customContextMenuRequested.connect(self.session_menu)
+        self.rename_btn.clicked.connect(self.rename_session)
         self.view_group.buttonClicked.connect(lambda _b: self.show_selected())
         self.transcribe_btn.clicked.connect(lambda: c.start_transcription(self.selected_session()))
         self.polish_btn.clicked.connect(self.polish)
@@ -256,6 +426,7 @@ class MainWindow(QMainWindow):
             self.playback.pause()
         self.playback.setEnabled(not recording)
         self.record_btn.set_recording(recording)
+        self.record_status.setText("录音中 · 点击停止" if recording else "点击开始录音")
         self.source_box.setEnabled(not recording)
         if not recording:
             self.timer_label.setText("00:00:00")
@@ -263,7 +434,7 @@ class MainWindow(QMainWindow):
 
     def on_tick(self, elapsed: float, level: float) -> None:
         self.timer_label.setText(clock(elapsed, hours=True))
-        self.meter.set_level(level, True)
+        self.meter.set_level(level, self.record_btn.recording)
 
     def on_event(self, event: dict) -> None:
         kind = event["type"]
@@ -275,11 +446,20 @@ class MainWindow(QMainWindow):
             self._set_busy(True)
             mode = event.get("mode")
             self.progress_label.setText({"prepare": "正在合并录音分块…", "polish": "准备润色…"}.get(mode, "准备中…"))
-            self.progress.setRange(0, 0 if mode == "prepare" else 100)
+            self.progress.setRange(0, 0 if mode in ("prepare", "import") else 100)
             self.progress.setValue(0)
             if mode in ("transcribe", "polish") and self.selected_session() == event["session"]:
                 self.set_view("polished" if mode == "polish" else "raw")  # follow the step that is running
                 self.render_live()
+        elif kind == "imported":
+            self._set_busy(False)
+            self.progress.setRange(0, 100)
+            self.progress_label.setText(event["text"])
+            if event["session"]:
+                self.set_view("raw")
+                self.show_selected()
+            if event["errors"]:
+                self.show_error(self.c.last_error)
         elif kind == "prepared":
             self._set_busy(False)
             self.progress.setRange(0, 100)
@@ -324,7 +504,7 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy: bool) -> None:
         self.progress.setVisible(busy)
         self.progress_label.show()
-        for b in (self.transcribe_btn, self.polish_btn, self.redo_btn, self.model_box, self.speakers_btn):
+        for b in (self.import_btn, self.transcribe_btn, self.polish_btn, self.redo_btn, self.model_box, self.speakers_btn):
             b.setEnabled(not busy)
 
     def change_model(self) -> None:
@@ -346,10 +526,61 @@ class MainWindow(QMainWindow):
 
     # --- sessions ----------------------------------------------------------------------------
 
+    def choose_recordings(self):
+        if self._import_dialog is not None:
+            self._import_dialog.showNormal()
+            self._import_dialog.raise_()
+            self._import_dialog.activateWindow()
+            return
+
+        # SoundCard initializes COM as MTA. Avoid the Windows shell picker and
+        # its blocking modal loop on the GUI thread.
+        dialog = QFileDialog(self, "", str(self._import_dir))
+        dialog.setOptions(QFileDialog.DontUseNativeDialog | QFileDialog.DontUseCustomDirectoryIcons)
+        dialog.setWindowTitle("导入录音（可多选）")
+        dialog.setFileMode(QFileDialog.ExistingFiles)
+        dialog.setNameFilter(FILE_FILTER)
+        dialog.setViewMode(QFileDialog.List)
+        dialog.setLabelText(QFileDialog.LookIn, "位置")
+        dialog.setLabelText(QFileDialog.FileName, "文件名")
+        dialog.setLabelText(QFileDialog.FileType, "文件类型")
+        dialog.setLabelText(QFileDialog.Accept, "导入")
+        dialog.setLabelText(QFileDialog.Reject, "取消")
+        dialog.finished.connect(self._finish_import_dialog)
+        self._import_dialog = dialog
+        dialog.show()
+
+    def _finish_import_dialog(self, result):
+        dialog = self._import_dialog
+        self._import_dialog = None
+        files = dialog.selectedFiles() if result == QDialog.Accepted else []
+        dialog.deleteLater()
+        if files:
+            self._import_dir = Path(files[0]).parent
+            self.c.import_recordings([Path(name) for name in files])
+
+    def dragEnterEvent(self, event):
+        urls = event.mimeData().urls()
+        if (self.import_btn.isEnabled() and event.possibleActions() & Qt.CopyAction
+                and urls and all(url.isLocalFile() for url in urls)
+                and any(Path(url.toLocalFile()).suffix.lower() in EXTENSIONS for url in urls)):
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+
+    def dropEvent(self, event):
+        if not self.import_btn.isEnabled() or not (event.possibleActions() & Qt.CopyAction):
+            return
+        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+        if paths:
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+            self.c.import_recordings(paths)
+
     def refresh_sessions(self, select: Path | None = None) -> None:
         current = select or self.selected_session()
         root = config.sessions_dir()
         self.sessions = sorted((p for p in root.iterdir() if p.is_dir()), reverse=True)
+        self.count_label.setText(str(len(self.sessions)))
         self.session_list.blockSignals(True)
         self.session_list.clear()
         for session in self.sessions:
@@ -364,13 +595,17 @@ class MainWindow(QMainWindow):
             if session == self.c.worker_session and self.c.is_busy:
                 status = {"prepare": "preparing", "polish": "polishing"}.get(self.c.mode, "transcribing")
             secs = meta.get("duration_sec")
-            length = f"   {clock(secs, hours=True)}" if secs else ""
+            length = clock(secs, hours=True) if secs else ""
             label = STATUS_LABELS.get(status, status)
             if status == "transcribed":
                 label = "已转写 · 已润色" if (output / POLISHED_MD).exists() else "已转写 · 未润色"
-            item = QListWidgetItem(f"{session.name}{length}\n{label}")
-            if status == "error":
-                item.setForeground(Qt.red)
+            try:
+                stamp = datetime.strptime(session.name[:15], "%Y%m%d-%H%M%S").strftime("%Y-%m-%d   %H:%M:%S")
+            except ValueError:
+                stamp = session.name
+            item = QListWidgetItem()
+            fallback = Path(meta.get("imported_file", "")).stem
+            self._set_session_item(item, read_title(session) or fallback, stamp, length, status, label)
             self.session_list.addItem(item)
         if current in self.sessions:
             self.session_list.setCurrentRow(self.sessions.index(current))
@@ -383,11 +618,81 @@ class MainWindow(QMainWindow):
         row = self.session_list.currentRow()
         return self.sessions[row] if 0 <= row < len(self.sessions) else None
 
+    @staticmethod
+    def _set_session_item(item, title, stamp, length, status, label):
+        item.setData(Qt.UserRole, (title, stamp, length, status, label))
+        item.setText("  ".join(filter(None, (title, stamp, length, label))))
+        item.setToolTip(f"<qt>{escape(item.text())}<br>双击或按 F2 修改标题</qt>")
+
+    def session_menu(self, pos):
+        item = self.session_list.itemAt(pos)
+        if item is None:
+            return
+        self.session_list.setCurrentItem(item)
+        session = self.selected_session()
+        menu = QMenu(self)
+        rename = menu.addAction(icon("edit"), "修改录音标题…")
+        action = menu.exec(self.session_list.viewport().mapToGlobal(pos))
+        if action == rename and self.selected_session() == session:
+            self.rename_session()
+        menu.deleteLater()
+
+    def rename_session(self):
+        session = self.selected_session()
+        if session is None:
+            return
+        title, stamp, *_ = self.session_list.currentItem().data(Qt.UserRole)
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("修改录音标题")
+        fallback = Path(read_meta(session).get("imported_file", "")).stem
+        when, default = ("导入时间", "文件名") if fallback else ("录音时间", "时间")
+        dialog.setLabelText(f"{when}  {stamp}\n清空标题并保存可恢复{default}显示。")
+        dialog.setTextValue(title)
+        editor = dialog.findChild(QLineEdit)
+        editor.setMinimumWidth(340)
+        editor.setPlaceholderText("输入录音标题")
+        editor.setClearButtonEnabled(True)
+        dialog.setOkButtonText("保存")
+        dialog.setCancelButtonText("取消")
+        accepted = dialog.exec()
+        new_title = dialog.textValue().strip()
+        dialog.deleteLater()
+        if not accepted or new_title == read_title(session):
+            return
+        try:
+            write_title(session, new_title)
+        except OSError as exc:
+            QMessageBox.warning(self, "修改录音标题", f"标题保存失败，请重试。\n{exc}")
+            return
+        # Background processing may have rebuilt the list while the editor was open.
+        if session in self.sessions:
+            item = self.session_list.item(self.sessions.index(session))
+            self._set_session_item(item, new_title or fallback, *item.data(Qt.UserRole)[1:])
+            if self.selected_session() == session:
+                self._update_window_title()
+
+    def _update_window_title(self):
+        item = self.session_list.currentItem()
+        title = item.data(Qt.UserRole)[0] if item else ""
+        self.setWindowTitle(f"{title} · HoAh-lite" if title else "HoAh-lite")
+
+    def show_hint(self, title: str, detail: str) -> None:
+        self.text.setPlainText("")
+        self.empty_title.setText(title)
+        self.empty_detail.setText(detail)
+        self.pages.setCurrentIndex(1)
+        self.copy_btn.setEnabled(False)
+
     def show_selected(self) -> None:
         session = self.selected_session()
+        self.rename_btn.setEnabled(session is not None)
+        self._update_window_title()
         self.playback.load(session)
+        self.player_rule.setVisible(bool(self.playback.paths))
+        self.pages.setCurrentIndex(0)
+        self.copy_btn.setEnabled(True)
         if session is None:
-            self.text.setPlainText("还没有录音。点击上方红/青色圆形按钮开始录音。")
+            self.show_hint("还没有录音", "点击左上方的圆形按钮开始录音，或将已有录音拖入窗口。")
             return
         model = self.c.settings.transcription_model
         output = result_dir(session, model)
@@ -401,30 +706,32 @@ class MainWindow(QMainWindow):
             if polished.exists():
                 self.text.setPlainText(polished.read_text(encoding="utf-8"))
             elif raw.exists():
-                self.text.setPlainText("这个会话还没有润色稿。\n\n点击“润色 / 继续”，用 "
-                                       f"{polisher.MODEL} 对原始转写只做润色和分段；完成后可在这里和“原始转写”来回切换对照。")
+                self.show_hint("等待润色", f"点击“润色 / 继续”，使用 {polisher.MODEL} 校对原始转写。")
             else:
-                self.text.setPlainText("还没有转写，也就没有润色稿。请先点击“转写 / 继续”。")
+                self.show_hint("暂无润色稿", "请先完成原始转写。")
             return
         if raw.exists():
             self.text.setPlainText(raw.read_text(encoding="utf-8"))
             return
         meta = read_meta(session)
+        imported = meta.get("imported_file")
         if model == config.ASTRA_MODEL and meta.get("status") != "recording":
             meta = read_meta(output)
         status = meta.get("status")
         if status == "recording":
-            hint = "录音中…"
+            hint = "点击上方红色按钮停止录音。"
         elif status == "preparing":
             hint = "正在合并和切分录音…"
         else:
             hint = f"点击“转写 / 继续”，用 {self.model_box.currentText()} 处理这段录音。"
+            if imported:
+                hint = f"已导入 {imported}\n" + hint
             for other, label in config.TRANSCRIPTION_MODELS.items():
                 if other != model and (result_dir(session, other) / "transcript.md").exists():
                     hint += f"\n\n已有 {label} 的转写稿，切换模型即可查看。"
         if meta.get("last_error"):
             hint += f"\n\n上次转写失败：{meta['last_error']}"
-        self.text.setPlainText(hint)
+        self.show_hint(STATUS_LABELS.get(status, "待转写"), hint)
 
     def render_live(self) -> None:
         session = self.selected_session()
@@ -440,18 +747,24 @@ class MainWindow(QMainWindow):
                 return
             blocks = [f"【{TRANSCRIPT_LABELS[t]}】\n{txt}" for t, txt in self.c.live_text.items() if txt]
             text = "\n\n".join(blocks) if blocks else "转写中…"
+        self.pages.setCurrentIndex(0)
+        self.copy_btn.setEnabled(True)
         self.text.set_text_preserving(text, follow_end=True)
 
     # --- actions -----------------------------------------------------------------------------------
 
     def redo(self) -> None:
         session = self.selected_session()
-        if session and QMessageBox.question(
-            self, "全部重新转写", f"将丢弃本会话中 {self.model_box.currentText()} 的转写和润色稿并重新转写。"
-            "另一模型的结果会保留。确定吗？"
-        ) != QMessageBox.Yes:
+        if session is None:
+            self.show_error("请先选择要重新转写的录音。")
             return
-        self.c.start_transcription(session, redo=True)
+        title, stamp, duration, *_ = self.session_list.currentItem().data(Qt.UserRole)
+        model = self.model_box.currentData()
+        prompt = RedoDialog(self, title, stamp, duration, model, imported=bool(read_meta(session).get("imported_file")))
+        confirmed = prompt.exec() == QDialog.Accepted
+        prompt.deleteLater()
+        if confirmed and self.model_box.currentData() == model:
+            self.c.start_transcription(session, redo=True)
 
     def polish(self) -> None:
         session = self.selected_session()
@@ -468,8 +781,15 @@ class MainWindow(QMainWindow):
         self.text.copy_all()
 
     def show_copied(self, chars: int) -> None:
-        self.copy_btn.setText(f"已复制 {chars} 字 ✓")
+        self.copy_btn.setIcon(icon("check", TEAL))
+        self.copy_btn.setText("已复制")
+        self.copy_btn.setToolTip(f"已复制 {chars} 字")
         self._copy_reset.start(1800)
+
+    def reset_copy(self) -> None:
+        self.copy_btn.setIcon(icon("copy"))
+        self.copy_btn.setText("复制")
+        self.copy_btn.setToolTip(COPY_HINT)
 
     def open_folder(self) -> None:
         session = self.selected_session()
@@ -481,12 +801,11 @@ class MainWindow(QMainWindow):
 
     def refresh_key_status(self) -> None:
         key, source = config.get_api_key()
-        if key:
-            self.key_label.setText(f"OpenAI API Key：已设置 {config.mask_key(key)}（{source}）")
-            self.key_label.setStyleSheet("")
-        else:
-            self.key_label.setText("OpenAI API Key：未设置，请点击右侧“设置…”填写")
-            self.key_label.setStyleSheet("color: #d0392f;")
+        self.key_label.setText("●  API 已配置" if key else "●  API 未配置")
+        self.key_label.setToolTip(f"OpenAI API Key 已设置（{source}）" if key else "点击设置填写 OpenAI API Key")
+        color, background = ("#08746b", "#dff3ee") if key else ("#925614", "#fff0d6")
+        self.key_label.setStyleSheet(f"color: {color}; background: {background}; font-size: 9pt;"
+                                     "padding: 4px 10px; border-radius: 11px;")
 
     def open_settings(self) -> None:
         SettingsDialog(self).exec()
@@ -573,7 +892,7 @@ class SettingsDialog(QDialog):
         super().__init__(main)
         self.main = main
         self.setWindowTitle("设置")
-        self.resize(680, 640)
+        self.resize(700, min(660, self.screen().availableGeometry().height() - 56))
         s = main.c.settings
         layout = QVBoxLayout(self)
 
@@ -591,8 +910,10 @@ class SettingsDialog(QDialog):
         row.addWidget(show)
         kl.addLayout(row)
         buttons = QHBoxLayout()
-        for text, slot in (("保存 / 替换 Key", self.save_key), ("删除 Key", self.delete_key), ("测试 Key", self.test_key)):
+        for text, slot, role in (("保存 / 替换 Key", self.save_key, "secondary"),
+                                 ("删除 Key", self.delete_key, "danger"), ("测试 Key", self.test_key, "")):
             b = QPushButton(text)
+            b.setObjectName(role)
             b.clicked.connect(slot)
             buttons.addWidget(b)
         buttons.addStretch()
@@ -605,6 +926,7 @@ class SettingsDialog(QDialog):
         self.refresh_key_state()
 
         form = QFormLayout()
+        form.setVerticalSpacing(10)
         self.lang_edit = QLineEdit(s.languages)
         self.lang_edit.setPlaceholderText("zh-cn, en")
         form.addRow("语言（逗号分隔）", self.lang_edit)

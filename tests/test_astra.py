@@ -5,7 +5,7 @@ import pytest
 
 from hoah_lite import astra, config, polisher, transcriber
 from hoah_lite.config import ASTRA_MODEL, Settings, result_dir
-from hoah_lite.recorder import write_meta
+from hoah_lite.recorder import read_title, write_meta, write_title
 from hoah_lite.transcriber import TranscribeError
 
 from .conftest import silence, tone
@@ -51,10 +51,12 @@ def test_pair_and_model_isolation(tmp_path, make_mp3):
     old = transcriber.run_session(tmp_path, Settings(), "k", lambda e: None, http=FakeHttp([ok("甲"), ok("乙")]))
     http = AstraHttp([completed("[00:00:00.180 – 00:00:02.100] S01 both 测试一下。\n"
                                 "[00:00:01.000 – 00:00:02.000] UNKNOWN system [重叠][听不清]\n"
-                                "[00:00:03.500 – 00:00:04.000] SOUND microphone [笑声]")])
+                                "[00:00:03.500 – 00:00:04.000] SOUND microphone [笑声]\n录音标题：测试录音")])
     events = []
     md = astra.run_session(tmp_path, settings, "k", events.append, http=http)
     assert len(http.calls) == 1
+    assert read_title(tmp_path) == "测试录音"
+    assert "录音标题" not in md and all("录音标题" not in e["text"] for e in events if e["type"] == "delta")
     call = http.calls[0]
     assert call["headers"]["Authorization"] == "Bearer k" and call["stream"]
     body = call["json"]
@@ -91,17 +93,38 @@ def test_joint_windows_resume_with_voice_and_global_time(tmp_path, make_mp3, mon
     with pytest.raises(TranscribeError, match="max_output_tokens"):
         astra.run_session(tmp_path, settings, "k", lambda e: None, http=http)
     assert len(http.calls) == 2
+    assert "录音标题" not in http.calls[0]["json"]["instructions"]
+    assert not read_title(tmp_path)
     parts = transcriber.load_state(output)["tracks"]["timeline"]["parts"]
     assert parts[0]["end"] == parts[1]["start"] <= 6
     assert [p["status"] for p in parts] == ["done", "error"]
     assert "system" not in parts[0]["active"] and parts[1]["text"] == ""
-    http = AstraHttp([completed("[00:00:00.000 – 00:00:01.000] S01 microphone 第二部分")])
+    http = AstraHttp([completed("[00:00:00.000 – 00:00:01.000] S01 microphone 第二部分\n录音标题：版本发布计划讨论")])
     md = astra.run_session(tmp_path, settings, "k", lambda e: None, http=http)
     assert len(http.calls) == 1
     content = http.calls[0]["json"]["input"][0]["content"]
     assert "第一部分" in content[0]["text"] and "参考声音 S01" in content[1]["text"]
+    assert "前文摘录" in content[0]["text"] and "录音标题" in http.calls[0]["json"]["instructions"]
+    assert read_title(tmp_path) == "版本发布计划" and "录音标题" not in md
     assert md.count("第一部分") == md.count("第二部分") == 1 and "S01 (0002)" in md
     assert "[" + astra.clock(round(parts[1]["start"] * 1000)) in md
+
+
+@pytest.mark.parametrize("during", [False, True])
+def test_auto_title_respects_manual_edits(tmp_path, make_mp3, during):
+    make_mp3("system.mp3", tone(1))
+    manual = "我自己的录音标题"
+    if not during:
+        write_title(tmp_path, manual)
+
+    def edit(event):
+        if during and event["type"] == "delta":
+            write_title(tmp_path, manual)
+
+    http = AstraHttp([completed("[00:00:00 – 00:00:01] S01 system 讨论版本计划。\n录音标题：版本计划")])
+    astra.run_session(tmp_path, Settings(transcription_model=ASTRA_MODEL), "k", edit, http=http)
+    assert ("录音标题" in http.calls[0]["json"]["instructions"]) == during
+    assert read_title(tmp_path) == manual
 
 
 def test_silent_pair(tmp_path, make_mp3):
@@ -109,7 +132,7 @@ def test_silent_pair(tmp_path, make_mp3):
     make_mp3("microphone.mp3", silence(1))
     md = astra.run_session(tmp_path, Settings(transcription_model=ASTRA_MODEL),
                                  "k", lambda e: None, http=AstraHttp([]))
-    assert "静音，未转写" in md
+    assert "静音，未转写" in md and not read_title(tmp_path)
 
 
 @pytest.mark.parametrize("text", ["", "总结", "[00:00:01 – 00:00:01] S01 system 错误",

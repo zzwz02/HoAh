@@ -3,10 +3,10 @@ import time
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QInputDialog, QLabel, QPushButton
 
 from hoah_lite import astra, config, playback, speakers, transcriber
 from hoah_lite.speaker_dialog import SegmentDialog
@@ -20,6 +20,149 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     monkeypatch.setattr(config, "data_dir", lambda: tmp_path)
     return QApplication.instance() or QApplication([])
+
+
+def test_transcript_colors_preserve_text_and_segment_selection(app):
+    view = TranscriptView()
+    text = ("[00:00:00.000 – 00:00:04.000] S01【甲】 (0001) · 麦克风  \n发言一\n\n"
+            "[00:00:04.000 – 00:00:06.000] S02【乙】 (0002) · 系统声音  \n发言二")
+    view.setPlainText(text)
+    view.highlighter.rehighlight()
+
+    def speaker_color(line):
+        block = view.document().findBlockByNumber(line)
+        pos = block.text().index("【")
+        return next(span.format.foreground().color() for span in block.layout().formats()
+                    if span.start <= pos < span.start + span.length)
+
+    assert speaker_color(0) != speaker_color(3)
+    view.follow_time(4200, "both", True)
+    view.selectAll()
+    assert view.selected_text() == text
+    assert view.selected_segments() == ["0001", "0002"]
+    view.close()
+
+
+def test_recorder_and_session_view_states(app, monkeypatch):
+    from hoah_lite.controller import Controller
+    from hoah_lite.main_window import MainWindow
+
+    monkeypatch.setattr(config, "get_api_key", lambda: (None, None))
+    controller = Controller(config.Settings(transcription_model=config.ASTRA_MODEL))
+    win = MainWindow(controller)
+    assert not win.copy_btn.isEnabled() and win.count_label.text() == "0"
+    assert not win.rename_btn.isEnabled()
+    controller.recording_changed.emit(True)
+    controller.tick.emit(83, .5)
+    assert win.timer_label.text() == "00:01:23" and win.meter.history[-1] == .5
+    controller.recording_changed.emit(False)
+    controller.tick.emit(0, 0)
+    assert not win.meter.history and win.source_box.isEnabled()
+    session = config.sessions_dir() / "20261215-092835"
+    output = session / "astra"
+    output.mkdir(parents=True)
+    win.refresh_sessions()
+    assert win.count_label.text() == "1" and win.selected_session() == session
+    assert "2026-12-15" in win.session_list.item(0).text()
+    assert not win.copy_btn.isEnabled()
+    (output / "transcript.md").write_text("测试正文", encoding="utf8")
+    win.refresh_sessions()
+    assert win.pages.currentWidget() is win.text and win.copy_btn.isEnabled()
+    win.view_buttons["polished"].click()
+    assert win.pages.currentWidget() is not win.text and not win.copy_btn.isEnabled()
+    win.view_buttons["raw"].click()
+    assert win.text.toPlainText() == "测试正文"
+    win.deleteLater()
+    app.processEvents()
+
+
+@pytest.fixture
+def session_window(app, monkeypatch):
+    from hoah_lite.controller import Controller
+    from hoah_lite.main_window import MainWindow
+
+    monkeypatch.setattr(config, "get_api_key", lambda: (None, None))
+    output = config.sessions_dir() / "20261215-092835" / "astra"
+    output.mkdir(parents=True)
+    (output / "transcript.md").write_text("测试正文", encoding="utf8")
+    win = MainWindow(Controller(config.Settings(transcription_model=config.ASTRA_MODEL)))
+    yield win
+    win.deleteLater()
+    app.processEvents()
+
+
+def test_session_title_survives_refresh_and_model_changes(session_window, monkeypatch):
+    from hoah_lite.recorder import read_title, write_meta
+
+    win = session_window
+    session = win.selected_session()
+    title = "发布 / 周会：计划"
+    edits = iter([(f"  {title}  ", True), ("取消修改", False), ("  ", True)])
+    initial = []
+
+    def edit(dialog):
+        initial.append(dialog.textValue())
+        value, accepted = next(edits)
+        dialog.setTextValue(value)
+        return accepted
+
+    monkeypatch.setattr(QInputDialog, "exec", edit)
+    win.rename_btn.click()
+    assert read_title(session) == title and title in win.windowTitle()
+    assert win.text.toPlainText() == "测试正文"
+    write_meta(session, {"duration_sec": 60})
+    win.refresh_sessions()
+    win.model_box.setCurrentIndex(0)
+    assert win.model_box.currentData() != config.ASTRA_MODEL
+    assert title in win.session_list.currentItem().text()
+    assert "2026-12-15" in win.session_list.currentItem().text()
+    win.rename_btn.click()
+    assert read_title(session) == title
+    win.session_list.itemDoubleClicked.emit(win.session_list.currentItem())
+    assert initial == ["", title, title]
+    assert read_title(session) == "" and title not in win.session_list.currentItem().text()
+    assert win.selected_session() == session
+    assert (session / "astra" / "transcript.md").read_text(encoding="utf8") == "测试正文"
+
+
+@pytest.mark.parametrize("model", [config.ASTRA_MODEL, config.TRANSCRIBE_MODEL])
+def test_redo_requires_explicit_confirmation(session_window, monkeypatch, model):
+    from hoah_lite.main_window import RedoDialog
+    from hoah_lite.recorder import write_title
+
+    win = session_window
+    session = win.selected_session()
+    win.model_box.setCurrentIndex(win.model_box.findData(model))
+    write_title(session, "周会")
+    win.refresh_sessions()
+    calls = []
+    monkeypatch.setattr(win.c, "start_transcription", lambda path, redo=False: calls.append((path, redo)))
+    execute = RedoDialog.exec
+    dialogs = []
+
+    def respond(box):
+        text = " ".join(label.text() for label in box.findChildren(QLabel))
+        cancel = next(b for b in box.findChildren(QPushButton) if b.isDefault())
+        confirm = box.findChild(QPushButton, "redoConfirm")
+        dialogs.append((text, cancel.text()))
+        actions = [lambda: QTest.keyClick(box.focusWidget(), Qt.Key_Return),
+                   lambda: QTest.keyClick(box.focusWidget(), Qt.Key_Escape),
+                   box.close, cancel.click, confirm.click]
+        QTimer.singleShot(0, actions[len(dialogs) - 1])
+        return execute(box)
+
+    monkeypatch.setattr(RedoDialog, "exec", respond)
+    assert win.redo_btn.text() == "全部重新转写"
+    for _ in range(4):
+        win.redo_btn.click()
+        assert not calls
+    win.redo_btn.click()
+    assert calls == [(session, True)] and len(dialogs) == 5
+    for text, default in dialogs:
+        assert "周会" in text and win.model_box.currentText() in text
+        assert "将清除" in text and "润色稿" in text and "将保留" in text
+        assert ("逐段修正" in text) == (model == config.ASTRA_MODEL)
+        assert default == "取消"
 
 
 def test_overlap_gaps_and_legacy():
